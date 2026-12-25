@@ -33,10 +33,11 @@ def release_due(session_factory: sessionmaker, inventory, batch: int = 100) -> i
 
 
 def cancel_unpaid(session_factory: sessionmaker, max_age: timedelta, batch: int = 100) -> int:
-    """Cancels orders still unpaid max_age after they were placed. Returns how many were cancelled."""
+    """Cancels orders still unpaid max_age after they were placed or, once confirmed, after confirmation. Returns how many were cancelled."""
     with session_factory() as session:
-        stale = select(Order).where(Order.status.in_(PAYABLE), Order.created_at < datetime.now(timezone.utc) - max_age)
-        orders = session.scalars(stale.order_by(Order.created_at).limit(batch).with_for_update(skip_locked=True)).all()
+        # updated_at moves only with the status, and a buyer can pay only once the order is confirmed.
+        stale = select(Order).where(Order.status.in_(PAYABLE), Order.updated_at < datetime.now(timezone.utc) - max_age)
+        orders = session.scalars(stale.order_by(Order.updated_at).limit(batch).with_for_update(skip_locked=True)).all()
         for order in orders:
             cancel_order(session, order, "system")
         session.commit()

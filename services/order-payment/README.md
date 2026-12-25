@@ -15,8 +15,8 @@ Status flow: `placed → confirmed → paid → shipped → delivered`, with `ca
 confirmed, by the wholesaler or the retailer (cancelling releases the stock). Only a verified Razorpay webhook can
 set `paid`.
 
-While payments are configured, orders still unpaid `UNPAID_ORDER_HOURS` after they were placed are cancelled
-automatically.
+While payments are configured, orders still unpaid `UNPAID_ORDER_HOURS` after they were placed or, once confirmed,
+after confirmation are cancelled automatically.
 
 ## Payments
 

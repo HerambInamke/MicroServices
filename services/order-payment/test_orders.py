@@ -575,7 +575,8 @@ def test_unpaid_orders_are_cancelled_once_with_two_sweepers(ctx):
     assert webhook(c, "order_rzp_1", 100000).json()["data"]["result"] == "captured"
     with sessions() as s:
         for order in s.scalars(select(Order)):
-            order.created_at = datetime.now(timezone.utc) - timedelta(hours=73)
+            # Set explicitly, or onupdate would make it now.
+            order.created_at = order.updated_at = datetime.now(timezone.utc) - timedelta(hours=73)
         s.commit()
     fresh = place(c, line).json()["data"]["id"]
 
@@ -588,6 +589,24 @@ def test_unpaid_orders_are_cancelled_once_with_two_sweepers(ctx):
     assert {p["cancelledBy"] for p in cancelled} == {"system"}
     release_due(sessions, inventory)
     assert inventory.stock[1] == 20  # 40 less the paid and the fresh order
+
+
+def test_confirming_restarts_the_unpaid_clock(ctx):
+    c, sessions = ctx["client"], sessionmaker(ctx["engine"])
+    order_id = confirmed_order(c)
+
+    def age(placed, confirmed):
+        now = datetime.now(timezone.utc)
+        with sessions() as s:
+            order = s.get(Order, order_id)
+            order.created_at, order.updated_at = now - timedelta(hours=placed), now - timedelta(hours=confirmed)
+            s.commit()
+
+    age(placed=73, confirmed=1)  # the buyer could only pay for the last hour
+    assert cancel_unpaid(sessions, timedelta(hours=72)) == 0
+    age(placed=100, confirmed=73)
+    assert cancel_unpaid(sessions, timedelta(hours=72)) == 1
+    assert ctx["outbox"].events[-1][1]["payload"]["cancelledBy"] == "system"
 
 
 def test_quotes_run_together_and_are_capped(ctx, monkeypatch):
