@@ -1,6 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import { NavLink, useParams } from 'react-router-dom';
-import { api, socket } from '../api';
+import { api, listen } from '../api';
 import { useApi, useSession } from '../hooks';
 
 type Thread = { id: string; wholesalerId: string; retailerId: string; lastMessageAt: string };
@@ -25,9 +25,7 @@ export function Chat() {
   // The socket only receives; any frame means the thread changed, so re-read it.
   useEffect(() => {
     if (!threadId) return;
-    const ws = socket(`/chat/${threadId}`);
-    ws.onmessage = reload;
-    return () => ws.close();
+    return listen(`/chat/${threadId}`, reload);
   }, [threadId, reload]);
 
   async function send(e: FormEvent) {

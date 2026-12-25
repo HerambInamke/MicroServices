@@ -86,8 +86,15 @@ function refresh(s: Session): Promise<Session | null> {
         setSession(next);
         return next;
       },
-      // Lost a race with another tab that rotated the same refresh token: use its session, else log out.
-      () => newerThan(s) ?? (setSession(null), null),
+      (err) => {
+        // Lost a race with another tab that rotated the same refresh token: use its session.
+        const other = newerThan(s);
+        if (other) return other;
+        // Log out only when the token was refused; offline or an overloaded server must not end the session.
+        if (!(err instanceof ApiError && err.status === 401)) throw err;
+        setSession(null);
+        return null;
+      },
     )
     .finally(() => {
       refreshing = null;
@@ -103,8 +110,9 @@ export async function apiFull<T>(method: string, path: string, body?: unknown): 
   } catch (err) {
     if (!(err instanceof ApiError && err.status === 401 && s)) throw err;
     const next = newerThan(s) ?? (await refresh(s));
-    if (!next) throw err;
-    return request(method, path, body, next.accessToken);
+    // Logged out: public pages still work without a token, private ones answer 401 again.
+    if (!next && method !== 'GET') throw err;
+    return request(method, path, body, next?.accessToken);
   }
 }
 
@@ -131,12 +139,52 @@ export async function signup(email: string, password: string, role: string) {
 
 export async function logout() {
   const s = getSession();
+  if (!s) return;
+  // An expired access token would be refused and leave the refresh token valid, so renew first.
+  const live = expired(s) ? await refresh(s).catch(() => s) : s;
   setSession(null);
-  if (s) await send('POST', '/auth/logout', { refreshToken: s.refreshToken }, s.accessToken).catch(() => {});
+  if (live) await send('POST', '/auth/logout', { refreshToken: live.refreshToken }, live.accessToken).catch(() => {});
 }
 
-// WebSockets cannot send headers, so the gateway takes the token from ?access_token=.
-export function socket(path: string) {
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  return new WebSocket(`${proto}://${location.host}/api/v1/ws${path}?access_token=${getSession()?.accessToken ?? ''}`);
+function expired(s: Session) {
+  try {
+    const payload = s.accessToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    return JSON.parse(atob(payload)).exp * 1000 < Date.now() + 5000;
+  } catch {
+    return false;
+  }
+}
+
+// Receives frames from /ws<path> until the returned function is called. The gateway closes a socket when its token
+// expires, so this reconnects with a fresh one, and calls onMessage(undefined) after a reconnect: re-read what was missed.
+export function listen(path: string, onMessage: (frame?: any) => void) {
+  let ws: WebSocket | undefined;
+  let timer: ReturnType<typeof setTimeout>;
+  let stopped = false;
+  let tries = 0;
+  async function connect() {
+    let s = getSession();
+    if (s && expired(s)) s = await refresh(s).catch(() => s);
+    if (stopped || !s) return;
+    // WebSockets cannot send headers, so the gateway takes the token from ?access_token=.
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    ws = new WebSocket(`${proto}://${location.host}/api/v1/ws${path}?access_token=${s.accessToken}`);
+    let opened = false;
+    ws.onopen = () => {
+      opened = true;
+      if (tries++) onMessage();
+    };
+    ws.onmessage = (e) => onMessage(JSON.parse(e.data));
+    ws.onclose = () => {
+      if (stopped) return;
+      tries = opened ? 1 : tries + 1;
+      timer = setTimeout(connect, Math.min(30_000, 1000 * 2 ** tries));
+    };
+  }
+  connect();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+    ws?.close();
+  };
 }

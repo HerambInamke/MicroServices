@@ -3,7 +3,7 @@ import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import '@fontsource-variable/anek-latin/wdth.css';
 import './style.css';
-import { logout, socket } from './api';
+import { listen, logout } from './api';
 import { useApi, useSession } from './hooks';
 import { Empty, Loading, ROLE_LABEL } from './ui';
 
@@ -35,11 +35,7 @@ function Unread() {
   const { data, reload } = useApi<unknown[]>('/notifications?unread=true');
   const { pathname } = useLocation();
   useEffect(reload, [pathname, reload]);
-  useEffect(() => {
-    const ws = socket('/notifications');
-    ws.onmessage = reload;
-    return () => ws.close();
-  }, [reload]);
+  useEffect(() => listen('/notifications', reload), [reload]);
   return data?.length ? <span className="count" aria-label={`${data.length} unread`}>{data.length}</span> : null;
 }
 

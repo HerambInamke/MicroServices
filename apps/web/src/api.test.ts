@@ -125,3 +125,30 @@ test('logout clears the session and revokes the refresh token', async () => {
   expect(mod.getSession()).toBeNull();
   expect(calls[0]).toMatchObject({ method: 'POST', path: '/auth/logout', body: { refreshToken: 'r1' } });
 });
+
+test('an overloaded or unreachable refresh keeps the session', async () => {
+  const mod = await loggedIn();
+  handler = (c) => (c.path === '/auth/refresh' ? fail(429, 'RATE_LIMITED') : fail(401, 'UNAUTHORIZED'));
+  await expect(mod.api('GET', '/orders')).rejects.toMatchObject({ status: 429 });
+  expect(mod.getSession()).toMatchObject({ refreshToken: 'r1' });
+});
+
+test('a public page still loads after the session has ended', async () => {
+  const mod = await loggedIn();
+  handler = (c) => (c.path === '/products' && !c.auth ? ok(['p']) : fail(401, 'INVALID_TOKEN'));
+  expect(await mod.api('GET', '/products')).toEqual(['p']);
+  expect(mod.getSession()).toBeNull();
+});
+
+test('logout with an expired access token renews first so the refresh token is really revoked', async () => {
+  const mod = await loggedIn();
+  const old = `h.${btoa(JSON.stringify({ exp: 1 }))}.s`;
+  localStorage.setItem('session', JSON.stringify({ accessToken: old, refreshToken: 'r1', user: { id: 'u1', email: 'x', role: 'retailer' } }));
+  // This tab still caches a1; a 401 makes it adopt the stored session.
+  handler = (c) => (c.path === '/auth/refresh' ? ok({ accessToken: 'a2', refreshToken: 'r2' }) : c.auth === 'Bearer a1' ? fail(401, 'X') : ok(null));
+  await mod.api('GET', '/x');
+  calls = [];
+  await mod.logout();
+  expect(calls.map((c) => c.path)).toEqual(['/auth/refresh', '/auth/logout']);
+  expect(calls[1]).toMatchObject({ auth: 'Bearer a2', body: { refreshToken: 'r2' } });
+});
