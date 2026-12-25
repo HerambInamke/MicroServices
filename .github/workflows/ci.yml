@@ -204,6 +204,13 @@ jobs:
       - run: npm run typecheck
       - run: npm test
       - run: npm run build
+      - run: docker build -t web .
+      - name: The image serves the app, deep links and 404s for missing assets
+        run: |
+          docker run -d --name web -p 8080:80 web
+          curl -sf --retry 10 --retry-all-errors --retry-delay 1 localhost:8080/ | grep -q 'id="root"'
+          curl -sf localhost:8080/verify/some-code | grep -q 'id="root"'
+          test "$(curl -s -o /dev/null -w '%{http_code}' localhost:8080/assets/missing.js)" = 404
 
   compose:
     name: docker-compose config
@@ -211,3 +218,57 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: docker compose config -q
+
+  compose-prod:
+    name: docker-compose production override
+    runs-on: ubuntu-latest
+    env:
+      COMPOSE_FILE: docker-compose.yml:docker-compose.prod.yml
+      # Throwaway values; the chain is the private anvil option from .env.example.
+      DOMAIN: localhost
+      PUBLIC_BASE_URL: https://localhost
+      JWT_SECRET: ci-placeholder
+      ADMIN_EMAIL: ci@example.com
+      ADMIN_PASSWORD: ci-placeholder
+      POSTGRES_PASSWORD: ci-placeholder
+      MONGO_PASSWORD: ci-placeholder
+      MINIO_PASSWORD: ci-placeholder
+      CLICKHOUSE_PASSWORD: ci-placeholder
+      IMMUDB_PASSWORD: ci-placeholder
+      CHAIN_RPC_URL: http://anvil:8545
+      RELAYER_KEY: "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80"
+      CONTRACT_ADDRESS: "0x5FbDB2315678afecb367f032d93F642f64180aa3"
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose config -q
+      - name: Every required variable is enforced
+        run: |
+          for v in DOMAIN PUBLIC_BASE_URL JWT_SECRET ADMIN_EMAIL ADMIN_PASSWORD POSTGRES_PASSWORD MONGO_PASSWORD \
+            MINIO_PASSWORD CLICKHOUSE_PASSWORD IMMUDB_PASSWORD CHAIN_RPC_URL RELAYER_KEY CONTRACT_ADDRESS; do
+            if env -u "$v" docker compose config -q 2>/dev/null; then echo "$v is not required"; exit 1; fi
+          done
+      # Services trust the identity headers the gateway sets, so nothing but the edge may be reachable.
+      - name: Only caddy publishes ports; everything long-running restarts
+        run: |
+          docker compose config --format json > config.json
+          jq -e '[.services | to_entries[] | select(.value.ports) | .key] == ["caddy"]' config.json
+          jq -e '[.services | to_entries[] | select(.value.restart != "unless-stopped") | .key] == ["contract-deploy"]' config.json
+      - run: docker compose run --rm --no-deps caddy caddy validate --config /etc/caddy/Caddyfile
+      - name: Datastores start on their volumes and the chain survives a crash
+        run: |
+          docker compose up -d --wait kafka minio anvil mongodb
+          docker compose run --rm contract-deploy | grep 'set CONTRACT_DEPLOY_BLOCK'
+          docker compose exec -T kafka kafka-topics --bootstrap-server localhost:9092 --create --topic ci-persist
+          sleep 10 # anvil saves its state every 5 seconds
+          docker compose kill anvil
+          docker compose rm -fs zookeeper kafka minio anvil mongodb
+          docker compose up -d --wait kafka minio anvil mongodb
+          out=$(docker compose run --rm contract-deploy); echo "$out"
+          if echo "$out" | grep -q 'set CONTRACT_DEPLOY_BLOCK'; then echo "the chain was lost"; exit 1; fi
+          docker compose exec -T kafka kafka-topics --bootstrap-server localhost:9092 --list | grep -x ci-persist
+      - name: The public dev key is refused on any other chain
+        run: |
+          if out=$(docker compose run --rm --no-deps -e CHAIN_RPC_URL=https://chain.invalid contract-deploy 2>&1); then exit 1; fi
+          echo "$out" | grep "public dev key"
+      - if: failure()
+        run: docker compose logs --tail 50

@@ -1,4 +1,4 @@
-# Local development stack. Only the API gateway is published to the host: downstream
+# Local development stack. Of the app, only the web app and API gateway are published to the host: downstream
 # services trust the X-User-* identity headers the gateway sets, so they must not be
 # reachable directly. Infra ports are published for local debugging tools.
 # Credentials default to dev-only placeholders; override them in .env (see .env.example).
@@ -87,8 +87,9 @@ services:
       - provenance_net
 
   minio:
-    # minio/minio is no longer published on Docker Hub; chainguard ships the same server.
-    image: chainguard/minio:latest
+    # minio/minio is no longer published on Docker Hub; chainguard ships the same server, but publishes only
+    # `latest`, so the digest (multi-arch, 2026-12-22) is the version pin.
+    image: chainguard/minio:latest@sha256:c993248207127cc1e7d551822093bfc1c23b11b23fa27dea9b97544de95571b7
     command: server /data --console-address ":9001"
     environment:
       MINIO_ROOT_USER: root
@@ -101,9 +102,10 @@ services:
 
   anvil:
     # Local EVM chain. Default mnemonic, so account 0 (the relayer) and the contract address are
-    # deterministic; --state keeps the chain across restarts so it stays in step with immudb.
+    # deterministic; --state keeps the chain across restarts so it stays in step with immudb
+    # (saved on stop and every 5 seconds; the default 60 would lose more anchors in a crash).
     image: ghcr.io/foundry-rs/foundry:v1.0.0
-    entrypoint: ["anvil", "--host", "0.0.0.0", "--state", "/home/foundry/anvil-state.json"]
+    entrypoint: ["anvil", "--host", "0.0.0.0", "--state", "/home/foundry/anvil-state.json", "--state-interval", "5"]
     ports:
       - "8545:8545"
     healthcheck:
@@ -117,6 +119,17 @@ services:
   contract-deploy:
     build:
       context: ./contracts
+    # The ledger starts only after this succeeds, so refusing here also keeps the ledger off a public chain whose
+    # relayer key everyone knows.
+    command:
+      - -c
+      - |
+        relayer=$$(cast wallet address --private-key "$$RELAYER_KEY") || exit 1
+        if [ "$$CHAIN_RPC_URL" != http://anvil:8545 ] && [ "$$relayer" = 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266 ]; then
+          echo "RELAYER_KEY is Anvil's public dev key; set your own key for $$CHAIN_RPC_URL" >&2
+          exit 1
+        fi
+        exec sh deploy.sh
     environment: &chain
       CHAIN_RPC_URL: ${CHAIN_RPC_URL:-http://anvil:8545}
       # Anvil's well-known dev account 0. Never use this key on a real network.
@@ -135,6 +148,16 @@ services:
     networks:
       - provenance_net
 
+  # The browser app; it proxies /api to the gateway so the browser sees one origin.
+  web:
+    <<: *app
+    build:
+      context: ./apps/web
+    ports:
+      - "8080:80"
+    depends_on:
+      - api-gateway
+
   api-gateway:
     <<: *app
     build:
@@ -144,6 +167,7 @@ services:
     environment:
       - PORT=3000
       - RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE:-300}
+      - AUTH_RATE_LIMIT_PER_MINUTE=${AUTH_RATE_LIMIT_PER_MINUTE:-30}
       - REDIS_URL=redis://redis:6379/3
       - JWT_SECRET=${JWT_SECRET:-dev-only-change-me}
       - AUTH_URL=http://auth-identity:8081
@@ -229,10 +253,12 @@ services:
       - CATALOG_URL=http://wholesale-catalog:8083
       - INVENTORY_URL=http://inventory-sync:8090
       - CHAT_URL=http://chat:8093
-      # Razorpay test-mode credentials; payments return 503 until these are set (see .env.example).
+      # Razorpay test-mode credentials; payments return 503 until all three are set (see .env.example).
       - RAZORPAY_KEY_ID=${RAZORPAY_KEY_ID:-}
       - RAZORPAY_KEY_SECRET=${RAZORPAY_KEY_SECRET:-}
       - RAZORPAY_WEBHOOK_SECRET=${RAZORPAY_WEBHOOK_SECRET:-}
+      # Orders still unpaid after this many hours are cancelled and their stock released.
+      - UNPAID_ORDER_HOURS=${UNPAID_ORDER_HOURS:-72}
     depends_on:
       postgres:
         condition: service_healthy
@@ -290,8 +316,8 @@ services:
       - DB_URL=postgres://root:${POSTGRES_PASSWORD:-rootpassword}@postgres:5432/qr_db?sslmode=disable
       - LEDGER_URL=http://provenance-ledger:8086
       - KAFKA_BROKERS=kafka:9092
-      # Origin encoded into printed QR codes; set to the public gateway URL outside local dev.
-      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-http://localhost:3000}
+      # Origin encoded into printed QR codes; set to the public web app URL outside local dev.
+      - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:-http://localhost:8080}
     depends_on:
       postgres:
         condition: service_healthy
