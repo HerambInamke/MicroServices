@@ -30,6 +30,10 @@
 	# Straight to the gateway: with TRUST_PROXY=1 it trusts exactly one hop, and Caddy replaces any X-Forwarded-For
 	# the client sent.
 	handle /api/* {
+		# Images may be 10 MiB; the rest is room for the multipart envelope.
+		request_body {
+			max_size 12MB
+		}
 		reverse_proxy api-gateway:3000
 	}
 

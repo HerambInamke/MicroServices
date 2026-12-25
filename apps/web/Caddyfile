@@ -1,3 +1,17 @@
+{
+	# Browsers pass the access token of a WebSocket in the query string, and proxy errors log the request URI.
+	log {
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					replace access_token REDACTED
+				}
+			}
+		}
+	}
+}
+
 # Serves the built app. /api is proxied here for local dev only; in production the edge (infra/Caddyfile) sends it
 # straight to the gateway.
 :80 {
