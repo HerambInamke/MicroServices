@@ -1,5 +1,6 @@
 import { useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
+import type { User } from '../api';
 import { Swatch } from '../Cloth';
 import { useApi, useSession } from '../hooks';
 import { loadProblem } from '../signing';
@@ -34,8 +35,7 @@ function MyId({ id }: { id: string }) {
   );
 }
 
-export function Pieces() {
-  const { user } = useSession()!;
+function PiecesOf({ user }: { user: User }) {
   const { data, error, status, reload } = useApi<Mine>('/pieces/mine');
   const [shown, setShown] = useState(40);
   const weaver = user.role === 'weaver';
@@ -84,4 +84,10 @@ export function Pieces() {
       )}
     </>
   );
+}
+
+// Keyed by login: another tab may switch to a second account on the same phone.
+export function Pieces() {
+  const { user } = useSession()!;
+  return <PiecesOf key={user.id} user={user} />;
 }

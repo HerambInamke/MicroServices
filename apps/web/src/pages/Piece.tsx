@@ -109,7 +109,7 @@ function Handoff({ piece, write }: { piece: PieceData; write: Write }) {
           <ErrorNote>{error}</ErrorNote>
           <div className="actions">
             <button className="second" disabled={busy} onClick={() => setChanging(true)}>Send to someone else</button>
-            <button className="quiet" disabled={busy} onClick={() => run(() => write(() => api('DELETE', `/pieces/${piece.id}/handoffs`), (p) => !p.pendingHandoff))}>{busy ? 'Withdrawing' : 'Withdraw offer'}</button>
+            <button className="quiet" disabled={busy} onClick={() => run(() => write(() => api('DELETE', `/pieces/${piece.id}/handoffs`), (p) => !p.pendingHandoff && p.currentOwnerId === piece.currentOwnerId))}>{busy ? 'Withdrawing' : 'Withdraw offer'}</button>
           </div>
           <Dialog open={changing} onClose={() => setChanging(false)} title="Send to someone else">
             <p>The new offer replaces this one.</p>
@@ -158,8 +158,8 @@ function Listing({ id }: { id: number }) {
   return <Link className="cust-chosen" to={`/products/${id}`}><span className="cust-thumb"><Photo id={data.imageIds?.[0]} seed={String(id)} alt="" /></span><span className="cust-what"><b>{data.name}</b><span className="muted">See the listing</span></span></Link>;
 }
 
-// Fewer handoffs in the contract than here: the newest is still being confirmed, which is not a mismatch.
-const unconfirmed = (c: Check) => c.onChainCount < c.mirroredCount;
+// Fewer handoffs in the contract than here, and none that differs: the newest is still being confirmed.
+const unconfirmed = (c: Check) => c.onChainCount < c.mirroredCount && (c.mismatch?.index ?? -1) < 0;
 
 function Verdict({ check, status, retry }: { check?: Check; status?: number; retry: () => void }) {
   const again = <button type="button" className="quiet" onClick={retry}>Check again</button>;

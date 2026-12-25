@@ -1,4 +1,5 @@
 import { useState, type ChangeEvent } from 'react';
+import type { User } from '../api';
 import { useSession } from '../hooks';
 import { backupText, createKey, hasWallet, linkWallet, plainly, restoreKey, unlinkKey, useSigningKey, type KeyState } from '../signing';
 import { Dialog, ErrorNote, Loading, PageHead, useAction } from '../ui';
@@ -11,8 +12,7 @@ const SAYS: Record<KeyState, [string, string]> = {
   missing: ['Your key is not on this device', 'It was made on another phone, computer or app. Restore your backup here, or create a new key to use instead.'],
 };
 
-export function SigningKey() {
-  const { user } = useSession()!;
+function KeyOf({ user }: { user: User }) {
   const { address, state, failed, reload } = useSigningKey(user.id);
   const { busy, error, run } = useAction();
   const [done, setDone] = useState<string>();
@@ -101,4 +101,10 @@ export function SigningKey() {
       </Dialog>
     </>
   );
+}
+
+// Keyed by login: another tab may switch to a second account on the same phone.
+export function SigningKey() {
+  const { user } = useSession()!;
+  return <KeyOf key={user.id} user={user} />;
 }
