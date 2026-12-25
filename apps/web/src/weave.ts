@@ -56,7 +56,11 @@ const lattice: Motif = (x, y, _h, v) => {
   const r = Math.abs(mod(x, p) - p / 2) + Math.abs(mod(y, p) - p / 2);
   return r === p / 2 || r === p / 2 - 2 ? 1 : r < 5 ? 2 : r === 7 ? 1 : 0;
 };
-const buta: Motif = (x, y, _h, v) => {
+const buta: Motif = (x, yy, h, v) => {
+  // Only whole rows of mangoes, centred in the band.
+  const n = Math.max(1, Math.floor(h / 17));
+  const y = yy - Math.max(0, Math.floor((h - n * 17) / 2));
+  if (y < 0 || y >= n * 17) return 0;
   const px = 19 + (v % 3) * 2;
   const row = Math.floor(y / 17);
   const cx = mod(x + (row % 2) * Math.floor(px / 2), px);
