@@ -1,6 +1,6 @@
 import { useEffect, type MouseEvent } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { api, ApiError, listen } from '../api';
+import { api, ApiError, listen, poke } from '../api';
 import { plain, refLink, write, type Notification } from '../deals';
 import '../deals.css';
 import { useApi } from '../hooks';
@@ -23,7 +23,7 @@ export function Notifications() {
         if (!(err instanceof ApiError && err.status === 404)) throw err; // 404: it expired, nothing to mark
       });
     }
-    reload();
+    poke('/notifications'); // this page and the header's unread count
   }, reload));
 
   return (
