@@ -347,6 +347,18 @@ func TestVerifyDetectsTamperedMirror(t *testing.T) {
 	}
 }
 
+func TestVerifyDetectsEditedPeople(t *testing.T) {
+	for i, who := range []string{"registration", "handoff"} {
+		f := newHandoffFixture(t)
+		f.handedOff(t)
+		f.st.events[f.pieceID][i].UserID = "someone-else"
+		v := verifyResult(t, f)
+		if m, _ := v["mismatch"].(map[string]any); v["verified"] != false || m["index"] != float64(1) {
+			t.Fatalf("an edited user in the %s entry must fail verification: %v", who, v)
+		}
+	}
+}
+
 func TestVerifyDetectsMissingMirror(t *testing.T) {
 	f := newHandoffFixture(t)
 	f.handedOff(t)

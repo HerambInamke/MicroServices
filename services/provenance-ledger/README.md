@@ -22,7 +22,7 @@ nothing was sent, accept answers 502 `CHAIN_ERROR`, the offer is open again and 
 | `POST /pieces` `{productId, description}` | weaver |
 | `GET /pieces/mine` → `{owned, incoming}` | any user: pieces they own, and pieces offered to them (newest 500 of each) |
 | `GET /pieces/:id`, `GET /pieces/:id/history` | public; `pendingHandoff` only for the owner and the offered recipient |
-| `GET /pieces/:id/verify` | public: compares immudb history with the chain. 502 `CHAIN_ERROR` means "could not check", not a mismatch; `onChainCount < mirroredCount` means "not confirmed on-chain" (a reset or lagging chain looks like this too) |
+| `GET /pieces/:id/verify` | public: compares immudb history with the chain, including that the people named are the ones who signed. 502 `CHAIN_ERROR` means "could not check", not a mismatch; `onChainCount < mirroredCount` means "not confirmed on-chain" (a reset or lagging chain looks like this too) |
 | `POST /pieces/:id/handoffs` `{toUserId}` | current owner; replaces an earlier offer |
 | `DELETE /pieces/:id/handoffs` | current owner: withdraws the offer (409 once the recipient has signed) |
 | `POST /pieces/:id/handoffs/accept` `{signature}` | the offered recipient |

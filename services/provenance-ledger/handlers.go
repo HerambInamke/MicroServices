@@ -191,16 +191,19 @@ func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var handoffs []Event // the registration entry is off-chain by design
+	var registeredBy string
 	for _, e := range events {
 		if e.Type == "handoff" {
 			handoffs = append(handoffs, e)
+		} else {
+			registeredBy = e.UserID
 		}
 	}
 	// An accept is on-chain before it is mirrored here; until then the extra entry is that handoff, not tampering.
 	if n := len(onChain); n == len(handoffs)+1 && p.Pending != nil && p.Pending.Accepting && common.Hash(onChain[n-1].DataHash) == common.HexToHash(p.Pending.DataHash) {
 		onChain = onChain[:n-1]
 	}
-	m := firstMismatch(handoffs, onChain)
+	m := firstMismatch(p.ID, registeredBy, handoffs, onChain)
 	if m != nil {
 		// A handoff that ran between the reads above looks like a mismatch too: check again if the piece moved.
 		now, err := s.store.Get(r.Context(), p.ID)
@@ -227,9 +230,13 @@ type mismatch struct {
 	Reason string `json:"reason"`
 }
 
-func firstMismatch(handoffs []Event, onChain []ChainEvent) *mismatch {
+func firstMismatch(pieceID, registeredBy string, handoffs []Event, onChain []ChainEvent) *mismatch {
+	from, prev := registeredBy, common.Hash{}
 	for i := 0; i < len(handoffs) && i < len(onChain); i++ {
 		e, c := handoffs[i], onChain[i]
+		// The hash covers who handed over and who received, so an edited userId no longer adds up to the signed hash.
+		signed := common.Hash(handoffHash(chainPieceID(pieceID), prev, from, e.UserID, e.Role))
+		from, prev = e.UserID, common.HexToHash(e.DataHash)
 		switch {
 		case common.HexToHash(e.DataHash) != common.Hash(c.DataHash):
 			return &mismatch{e.Index, "dataHash differs from the contract"}
@@ -237,6 +244,8 @@ func firstMismatch(handoffs []Event, onChain []ChainEvent) *mismatch {
 			return &mismatch{e.Index, "actor differs from the contract"}
 		case e.Role != c.Role:
 			return &mismatch{e.Index, "role differs from the contract"}
+		case signed != common.Hash(c.DataHash):
+			return &mismatch{e.Index, "the people named here differ from what was signed"}
 		}
 	}
 	if len(onChain) < len(handoffs) {
