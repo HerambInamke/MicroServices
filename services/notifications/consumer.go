@@ -10,7 +10,7 @@ import (
 	"github.com/segmentio/kafka-go"
 )
 
-var topics = []string{"order.placed", "order.status.changed", "payment.completed", "piece.handoff.signed", "chat.message.sent", "chat.offer.updated"}
+var topics = []string{"order.placed", "order.status.changed", "payment.completed", "piece.handoff.offered", "piece.handoff.signed", "chat.message.sent", "chat.offer.updated"}
 
 // eventPayload is the union of the fields each topic's payload carries.
 type eventPayload struct {
@@ -22,6 +22,7 @@ type eventPayload struct {
 	Currency     string `json:"currency"`
 	PieceID      string `json:"pieceId"`
 	FromUserID   string `json:"fromUserId"`
+	ToUserID     string `json:"toUserId"`
 	ThreadID     string `json:"threadId"`
 	RecipientID  string `json:"recipientId"`
 	Kind         string `json:"kind"`
@@ -36,6 +37,8 @@ func notificationFor(topic string, p eventPayload) (n Notification, ok bool) {
 		return Notification{UserID: p.RetailerID, Title: "Order " + p.Status, Body: "Order " + p.OrderID + " is now " + p.Status, RefType: "order", RefID: p.OrderID}, true
 	case "payment.completed":
 		return Notification{UserID: p.WholesalerID, Title: "Payment received", Body: "Order " + p.OrderID + " was paid: " + p.Total + " " + p.Currency, RefType: "order", RefID: p.OrderID}, true
+	case "piece.handoff.offered":
+		return Notification{UserID: p.ToUserID, Title: "Handoff offered", Body: "Piece " + p.PieceID + " was offered to you; accept it to become the owner", RefType: "piece", RefID: p.PieceID}, true
 	case "piece.handoff.signed":
 		return Notification{UserID: p.FromUserID, Title: "Handoff accepted", Body: "Piece " + p.PieceID + " was accepted by the next owner", RefType: "piece", RefID: p.PieceID}, true
 	case "chat.message.sent":
@@ -76,18 +79,26 @@ func handleEvent(ctx context.Context, store Store, topic string, value []byte) e
 	return err
 }
 
+// eventReader is the part of *kafka.Reader that consume uses.
+type eventReader interface {
+	FetchMessage(context.Context) (kafka.Message, error)
+	CommitMessages(context.Context, ...kafka.Message) error
+}
+
 func newEventReader(brokers string) *kafka.Reader {
 	return kafka.NewReader(kafka.ReaderConfig{
 		Brokers:     strings.Split(brokers, ","),
 		GroupID:     "notifications",
 		GroupTopics: topics,
 		StartOffset: kafka.FirstOffset,
+		// kafka-go assigns no partitions at all while any one topic is missing, and only looks again if it is watching.
+		WatchPartitionChanges: true,
 	})
 }
 
-// consume runs forever. The offset is committed only after the notification is stored, so a
+// consume runs until ctx is cancelled. The offset is committed only after the notification is stored, so a
 // crash or Redis outage replays the message instead of losing it (Add dedups on eventId).
-func consume(ctx context.Context, r *kafka.Reader, store Store) {
+func consume(ctx context.Context, r eventReader, store Store) {
 	for {
 		msg, err := r.FetchMessage(ctx)
 		if err != nil {
@@ -100,7 +111,11 @@ func consume(ctx context.Context, r *kafka.Reader, store Store) {
 		}
 		for err := handleEvent(ctx, store, msg.Topic, msg.Value); err != nil; err = handleEvent(ctx, store, msg.Topic, msg.Value) {
 			log.Printf("could not store notification for %s at offset %d, retrying: %v", msg.Topic, msg.Offset, err)
-			time.Sleep(2 * time.Second)
+			select {
+			case <-ctx.Done():
+				return // not committed, so it is replayed after the restart
+			case <-time.After(2 * time.Second):
+			}
 		}
 		if err := r.CommitMessages(ctx, msg); err != nil {
 			log.Printf("kafka commit failed at offset %d: %v", msg.Offset, err)
