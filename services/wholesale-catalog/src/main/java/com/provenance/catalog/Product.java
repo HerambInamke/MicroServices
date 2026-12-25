@@ -17,6 +17,7 @@ import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
+import org.hibernate.annotations.BatchSize;
 
 @Entity
 @Table(name = "products")
@@ -32,10 +33,12 @@ public class Product {
     private Long categoryId;
     private Integer moq;
     private BigDecimal basePrice;
+    private String imageIds = ""; // media ids joined with commas; they are UUIDs, so never contain one
     private Instant createdAt;
     private Instant updatedAt;
 
-    // Eager: tiers are a handful of rows and are always shown with the product.
+    // Eager: tiers are a handful of rows and are always shown with the product. Batched so a page is not one query each.
+    @BatchSize(size = 100)
     @ElementCollection(fetch = FetchType.EAGER)
     @CollectionTable(name = "price_tiers", joinColumns = @JoinColumn(name = "product_id"))
     @OrderBy("minQty ASC")
@@ -116,6 +119,15 @@ public class Product {
 
     public void setBasePrice(BigDecimal basePrice) {
         this.basePrice = basePrice;
+    }
+
+    /** In display order: the first is the cover. */
+    public List<String> getImageIds() {
+        return imageIds.isEmpty() ? List.of() : List.of(imageIds.split(","));
+    }
+
+    public void setImageIds(List<String> ids) {
+        this.imageIds = String.join(",", ids);
     }
 
     public Instant getCreatedAt() {

@@ -15,6 +15,13 @@ source of truth for prices: order-payment asks it for a quote, so a client can n
 | `POST /products/:id/price-tiers` | owner |
 | `GET /products/:id/quote?qty=` | internal: the price for that quantity after MOQ and tiers |
 
+Products carry `imageIds`: up to 8 media ids in display order, the first being the cover. `POST` and `PATCH` accept it
+(a `PATCH` without it keeps the images, `[]` removes them). Only the id's format is checked, not that the media exists.
+An image is served at `/api/v1/media/{id}/content`.
+
+Deleting a product removes it for good. Orders keep their own copy of the price and quantity; pieces and designs keep
+the product id, which then answers 404 here.
+
 ## Events
 
 Publishes `ProductCreated`, `ProductUpdated` and `ProductDeleted` on the `product.changed` topic keyed by product id

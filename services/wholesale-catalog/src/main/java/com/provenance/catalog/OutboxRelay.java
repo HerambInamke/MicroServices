@@ -35,16 +35,20 @@ public class OutboxRelay {
 
     private final JdbcTemplate jdbc;
     private final TransactionTemplate tx;
-    private final Producer<String, String> producer;
+    private final String brokers;
+    private Producer<String, String> producer; // created on the first tick, only touched by the scheduler thread
 
     public OutboxRelay(JdbcTemplate jdbc, PlatformTransactionManager txManager, @Value("${KAFKA_BROKERS:}") String brokers) {
         this.jdbc = jdbc;
         this.tx = new TransactionTemplate(txManager);
         if (brokers.isBlank()) {
             log.warn("KAFKA_BROKERS not set: product events stay in the outbox");
-            this.producer = null;
-            return;
         }
+        this.brokers = brokers;
+    }
+
+    /** Not in the constructor: it throws while the Kafka host does not resolve, which would stop the catalog from starting. */
+    private Producer<String, String> connect() {
         Properties p = new Properties();
         p.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, brokers);
         p.put(ProducerConfig.ACKS_CONFIG, "all");
@@ -52,19 +56,22 @@ public class OutboxRelay {
         p.put(ProducerConfig.MAX_BLOCK_MS_CONFIG, 5000);
         p.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
         p.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
-        this.producer = new KafkaProducer<>(p);
+        return new KafkaProducer<>(p);
     }
 
     @Scheduled(fixedDelay = 1000)
     void tick() {
-        if (producer == null) {
+        if (brokers.isBlank()) {
             return;
         }
         try {
+            if (producer == null) {
+                producer = connect();
+            }
             while (relayOnce(this::sendToKafka) > 0) {
                 // keep going while there is a backlog
             }
-        } catch (RuntimeException e) { // e.g. the database is restarting; try again on the next tick
+        } catch (RuntimeException e) { // e.g. the database is restarting or Kafka is not up yet; try again on the next tick
             log.error("outbox relay failed", e);
         }
     }

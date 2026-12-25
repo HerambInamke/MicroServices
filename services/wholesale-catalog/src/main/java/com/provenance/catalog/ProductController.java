@@ -6,6 +6,7 @@ import jakarta.validation.constraints.Digits;
 import jakarta.validation.constraints.Min;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Pattern;
 import jakarta.validation.constraints.Size;
 import java.math.BigDecimal;
 import java.time.Instant;
@@ -28,20 +29,23 @@ import org.springframework.web.bind.annotation.RestController;
 public class ProductController {
 
     private static final int MAX_QTY = 1_000_000;
+    private static final String UUID = "[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
 
     public record CreateProduct(
             @NotBlank @Size(max = 200) String name,
             @Size(max = 2000) String description,
             @NotNull Long categoryId,
             @NotNull @Min(1) Integer moq,
-            @NotNull @DecimalMin("0.01") @Digits(integer = 10, fraction = 2) BigDecimal basePrice) {}
+            @NotNull @DecimalMin("0.01") @Digits(integer = 10, fraction = 2) BigDecimal basePrice,
+            @Size(max = 8) List<@NotNull @Pattern(regexp = UUID, message = "must be a media id") String> imageIds) {}
 
     public record UpdateProduct(
             @Size(max = 200) String name,
             @Size(max = 2000) String description,
             Long categoryId,
             @Min(1) Integer moq,
-            @DecimalMin("0.01") @Digits(integer = 10, fraction = 2) BigDecimal basePrice) {}
+            @DecimalMin("0.01") @Digits(integer = 10, fraction = 2) BigDecimal basePrice,
+            @Size(max = 8) List<@NotNull @Pattern(regexp = UUID, message = "must be a media id") String> imageIds) {}
 
     public record Tier(
             @NotNull @Min(1) Integer minQty,
@@ -51,12 +55,12 @@ public class ProductController {
 
     public record ProductView(
             Long id, String wholesalerId, String name, String description, Long categoryId,
-            Integer moq, BigDecimal basePrice, List<Tier> priceTiers, Instant createdAt, Instant updatedAt) {
+            Integer moq, BigDecimal basePrice, List<String> imageIds, List<Tier> priceTiers, Instant createdAt, Instant updatedAt) {
 
         static ProductView of(Product p) {
             List<Tier> tiers = p.getPriceTiers().stream().map(t -> new Tier(t.getMinQty(), t.getUnitPrice())).toList();
             return new ProductView(p.getId(), p.getWholesalerId(), p.getName(), p.getDescription(), p.getCategoryId(),
-                    p.getMoq(), p.getBasePrice(), tiers, p.getCreatedAt(), p.getUpdatedAt());
+                    p.getMoq(), p.getBasePrice(), p.getImageIds(), tiers, p.getCreatedAt(), p.getUpdatedAt());
         }
     }
 
@@ -74,6 +78,9 @@ public class ProductController {
             @RequestParam(defaultValue = "20") int limit) {
         if (page < 1 || limit < 1 || limit > 100) {
             throw ApiException.badRequest("INVALID_PAGING", "page must be >= 1 and limit between 1 and 100");
+        }
+        if ((long) page * limit > Integer.MAX_VALUE) { // the offset is an int further down
+            throw ApiException.badRequest("INVALID_PAGING", "page is too large");
         }
         Page<Product> result = service.list(wholesalerId, categoryId, page, limit);
         Map<String, Object> meta = Map.of("page", page, "limit", limit,
@@ -101,7 +108,7 @@ public class ProductController {
             @RequestHeader(name = "X-User-Id", required = false) String userId,
             @RequestHeader(name = "X-User-Role", required = false) String role,
             @Valid @RequestBody CreateProduct req) {
-        var fields = new ProductService.ProductFields(req.name(), req.description(), req.categoryId(), req.moq(), req.basePrice());
+        var fields = new ProductService.ProductFields(req.name(), req.description(), req.categoryId(), req.moq(), req.basePrice(), req.imageIds());
         Product p = service.create(Caller.of(userId, role), fields);
         return ApiResponse.ok(ProductView.of(p));
     }
@@ -112,7 +119,7 @@ public class ProductController {
             @RequestHeader(name = "X-User-Role", required = false) String role,
             @PathVariable Long id,
             @Valid @RequestBody UpdateProduct req) {
-        var fields = new ProductService.ProductFields(req.name(), req.description(), req.categoryId(), req.moq(), req.basePrice());
+        var fields = new ProductService.ProductFields(req.name(), req.description(), req.categoryId(), req.moq(), req.basePrice(), req.imageIds());
         Product p = service.update(Caller.of(userId, role), id, fields);
         return ApiResponse.ok(ProductView.of(p));
     }
