@@ -67,7 +67,7 @@ func TestMigrationsApplyOnce(t *testing.T) {
 		rows.Scan(&v)
 		versions = append(versions, v)
 	}
-	if fmt.Sprint(versions) != "[0001_users.sql 0002_refresh_tokens.sql]" {
+	if fmt.Sprint(versions) != "[0001_users.sql 0002_refresh_tokens.sql 0003_users_email_lower.sql]" {
 		t.Fatalf("recorded versions: %v", versions)
 	}
 }
@@ -123,5 +123,53 @@ func TestPGStoreSignupLoginQueries(t *testing.T) {
 	}
 	if _, err := s.UseRefresh(ctx, "jti-old"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expired refresh: %v", err)
+	}
+
+	// Pruning removes expired tokens only.
+	if err := s.SaveRefresh(ctx, "jti-live", u.ID, time.Now().Add(time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.pruneRefresh(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var left int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM refresh_tokens WHERE jti IN ('jti-old', 'jti-live')`).Scan(&left); err != nil || left != 1 {
+		t.Fatalf("tokens left: %d %v", left, err)
+	}
+	if owner, err := s.UseRefresh(ctx, "jti-live"); err != nil || owner != u.ID {
+		t.Fatalf("live token after pruning: %q %v", owner, err)
+	}
+}
+
+func TestPGStoreEmailCase(t *testing.T) {
+	s := testStore(t)
+	ctx := context.Background()
+
+	// Accounts created before signup lowercased emails.
+	legacy := map[string]string{}
+	for _, email := range []string{"Old@x.com", "Twin@x.com", "twin@x.com"} {
+		var id string
+		if err := s.pool.QueryRow(ctx, `INSERT INTO users (email, password_hash, role) VALUES ($1, 'h', 'retailer') RETURNING id`, email).Scan(&id); err != nil {
+			t.Fatal(err)
+		}
+		legacy[email] = id
+	}
+	for typed, want := range map[string]string{"Old@x.com": "Old@x.com", "old@x.com": "Old@x.com", "OLD@X.com": "Old@x.com", "Twin@x.com": "Twin@x.com", "twin@x.com": "twin@x.com"} {
+		if u, err := s.FindUser(ctx, typed, ""); err != nil || u.ID != legacy[want] {
+			t.Errorf("find %s: %+v %v, want %s", typed, u, err, want)
+		}
+	}
+	if _, err := s.CreateUser(ctx, User{Email: "old@x.com", PasswordHash: "h", Role: "retailer"}); !errors.Is(err, ErrDuplicate) {
+		t.Fatalf("signup over a mixed-case account: %v", err)
+	}
+
+	for _, email := range []string{"Admin@x.com", "admin@x.com"} {
+		if err := s.seedAdmin(ctx, email, "hash"); err != nil {
+			t.Fatalf("seed %s: %v", email, err)
+		}
+	}
+	var admins int
+	if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM users WHERE role = 'admin'`).Scan(&admins); err != nil || admins != 1 {
+		t.Fatalf("admins: %d %v", admins, err)
 	}
 }

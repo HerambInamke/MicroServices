@@ -1,6 +1,7 @@
 const { test, before, after } = require('node:test');
 const assert = require('node:assert');
 const http = require('http');
+const net = require('net');
 const jwt = require('jsonwebtoken');
 const { createApp } = require('./app');
 
@@ -106,6 +107,10 @@ test('public GET is open but writes need a token', async () => {
   assert.equal((await fetch(`${base}/api/v1/payments/webhook`, { method: 'POST' })).status, 502); // public, order upstream down
   assert.equal((await get('/api/v1/pieces/p1/verify')).status, 201);
   assert.equal((await fetch(`${base}/api/v1/pieces/p1/handoffs`, { method: 'POST' })).status, 401);
+  assert.equal((await get('/api/v1/pieces/mine')).status, 401);
+  assert.equal((await get('/api/v1/pieces/mine/')).status, 401);
+  assert.equal((await get('/api/v1/pieces/mine', { authorization: `Bearer ${access}` })).status, 201);
+  assert.equal((await get('/api/v1/pieces/mine-1')).status, 201);
   assert.equal((await get('/api/v1/qr/abc/resolve')).status, 201);
   assert.equal((await fetch(`${base}/api/v1/qr/abc/scan-log`, { method: 'POST' })).status, 201);
   assert.equal((await fetch(`${base}/api/v1/qr/p1/generate`, { method: 'POST' })).status, 401);
@@ -127,14 +132,19 @@ test('public GET is open but writes need a token', async () => {
   assert.equal((await get('/api/v1/chat/threads')).status, 401);
 });
 
-test('internal inventory endpoints are not routed, even with a token', async () => {
-  for (const path of ['/api/v1/inventory/reserve', '/api/v1/inventory/release', '/api/v1/inventory/reserve/']) {
+test('internal endpoints are not routed, even with a token', async () => {
+  for (const path of ['/api/v1/inventory/reserve', '/api/v1/inventory/release', '/api/v1/inventory/settle', '/api/v1/inventory/reserve/']) {
     const r = await fetch(`${base}${path}`, { method: 'POST', headers: { authorization: `Bearer ${access}` } });
     assert.equal(r.status, 404, path);
   }
-  for (const path of ['/api/v1/chat/offers/abc', '/api/v1/chat/offers/abc/', '/api/v1/chat/offers']) {
+  for (const path of ['/api/v1/chat/offers/abc', '/api/v1/chat/offers/abc/', '/api/v1/chat/offers', '/api/v1/chat/OFFERS/abc', '/api/v1/users/u1', '/api/v1/users/u1/']) {
     assert.equal((await get(path, { authorization: `Bearer ${access}` })).status, 404, path);
   }
+});
+
+test('changing a role is still routed', async () => {
+  const r = await fetch(`${base}/api/v1/users/u1/role`, { method: 'PATCH', headers: { authorization: `Bearer ${access}` } });
+  assert.equal(r.status, 201);
 });
 
 // fetch() normalises dot segments client-side, so send the raw path.
@@ -154,6 +164,90 @@ test('dot segments cannot reach internal routes', async () => {
     assert.equal(await rawPost(path), 404, path);
   }
   assert.equal(await rawPost('/api/v1/inventory/5'), 201); // normal paths still proxy
+});
+
+test('percent-encoded letters are refused, real escapes are not', async () => {
+  for (const path of ['/api/v1/inventory/reserv%65', '/api/v1/auth/logi%6E', '/api/v1/chat/%6fffers/x']) {
+    assert.equal(await rawPost(path), 404, path);
+  }
+  assert.equal(await rawPost('/api/v1/designs/a%20b%C3%A9'), 201);
+});
+
+// Sends raw bytes and resolves with everything received once the gateway closes the connection.
+function rawRequest(text, server = gateway) {
+  return new Promise((resolve, reject) => {
+    const c = net.connect(server.address().port, '127.0.0.1');
+    let out = '';
+    c.on('data', (d) => (out += d));
+    c.on('close', () => resolve(out));
+    c.on('error', reject);
+    c.setTimeout(3000, () => c.destroy(new Error('gateway left the connection open')));
+    c.write(text);
+  });
+}
+
+test('an absolute request URL cannot choose the upstream host', async () => {
+  const seen = [];
+  const other = http.createServer((req, res) => {
+    seen.push(req.url);
+    res.end();
+  });
+  const port = await listen(other);
+  const out = await rawRequest(`GET http://127.0.0.1:${port}/api/v1/products HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n`);
+  other.close();
+  assert.match(out, /^HTTP\/1\.1 404 /);
+  assert.deepEqual(seen, []);
+});
+
+test('unparseable URLs get 404 on HTTP and WebSocket', async () => {
+  const http404 = await rawRequest('GET /api/v1///[ HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n');
+  assert.match(http404, /^HTTP\/1\.1 404 /);
+  const ws404 = await rawRequest('GET // HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\r\n');
+  assert.match(ws404, /^HTTP\/1\.1 404 /);
+});
+
+test('an HTTP/1.0 client gets a plain body, not chunks', async () => {
+  const out = await rawRequest('GET /api/v1/products HTTP/1.0\r\n\r\n');
+  assert.doesNotMatch(out, /transfer-encoding/i);
+  assert.equal(JSON.parse(out.split('\r\n\r\n')[1]).url, '/products');
+});
+
+test('a service dying mid-response ends the client response', async () => {
+  const dying = http.createServer((req, res) => {
+    res.writeHead(200, { 'content-length': 100 });
+    res.write('part');
+    setTimeout(() => req.socket.destroy(), 20);
+  });
+  const server = http.createServer(createApp({ services: { catalog: `http://127.0.0.1:${await listen(dying)}` }, secret: SECRET }));
+  await listen(server);
+  assert.match(await rawRequest('GET /api/v1/products HTTP/1.1\r\nHost: x\r\n\r\n', server), /part$/);
+  server.close();
+  dying.close();
+});
+
+test('a client leaving mid-upload closes the upstream request', { timeout: 5000 }, async () => {
+  let upstreamClosed;
+  const closed = new Promise((resolve) => (upstreamClosed = resolve));
+  let client;
+  const waiting = http.createServer((req) => {
+    req.on('error', () => {});
+    req.on('close', upstreamClosed);
+    client.destroy(); // the request arrived; now the client leaves
+  });
+  const server = http.createServer(createApp({ services: { auth: `http://127.0.0.1:${await listen(waiting)}` }, secret: SECRET }));
+  client = net.connect(await listen(server), '127.0.0.1');
+  client.write('POST /api/v1/auth/login HTTP/1.1\r\nHost: x\r\nContent-Length: 100\r\n\r\nabc');
+  await closed;
+  server.close();
+  waiting.close();
+});
+
+test('bodies over the limit get 413, a 10 MiB upload passes', { timeout: 20_000 }, async () => {
+  const upload = (mib) => fetch(`${base}/api/v1/media`, { method: 'POST', headers: { authorization: `Bearer ${access}` }, body: Buffer.alloc(mib * 1024 * 1024) });
+  const r = await upload(13);
+  assert.equal(r.status, 413);
+  assert.equal((await r.json()).error.code, 'BODY_TOO_LARGE');
+  assert.equal((await upload(10)).status, 201);
 });
 
 test('unknown route is 404 and an unreachable service is 502', async () => {
@@ -179,6 +273,24 @@ test('rate limit returns 429', async () => {
   for (let i = 0; i < 3; i++) codes.push((await fetch(`http://127.0.0.1:${port}/api/v1/products`)).status);
   server.close();
   assert.deepEqual(codes, [404, 404, 429]);
+});
+
+test('images do not count against the rate limit', async () => {
+  const server = http.createServer(createApp({ services: { media: upstreamURL }, secret: SECRET, rateLimitPerMinute: 1 }));
+  const port = await listen(server);
+  const codes = [];
+  for (const path of ['m1/content', 'm2/content', 'm1', 'm1', 'm1/content']) codes.push((await fetch(`http://127.0.0.1:${port}/api/v1/media/${path}`)).status);
+  server.close();
+  assert.deepEqual(codes, [201, 201, 201, 429, 201]);
+});
+
+test('login and signup each have their own tighter limit', async () => {
+  const server = http.createServer(createApp({ services: { auth: upstreamURL }, secret: SECRET, authRateLimitPerMinute: 1 }));
+  const port = await listen(server);
+  const codes = [];
+  for (const path of ['login', 'login', 'signup', 'signup', 'refresh', 'refresh']) codes.push((await fetch(`http://127.0.0.1:${port}/api/v1/auth/${path}`, { method: 'POST' })).status);
+  server.close();
+  assert.deepEqual(codes, [201, 429, 201, 429, 201, 201]);
 });
 
 // Statuses for n requests spread round-robin over gateways built from the given options.
@@ -294,6 +406,15 @@ test('websocket upgrade forwards identity, strips the token and pipes both ways'
   socket.write('ping');
   assert.equal(await echoed, 'ping');
   socket.destroy();
+});
+
+test('websocket closes when its token expires', { timeout: 5000 }, async () => {
+  const brief = token({ sub: 'user-1', role: 'wholesaler', typ: 'access' }, { expiresIn: '2s' });
+  const { status, socket } = await upgrade(`/api/v1/ws/chat/t1?access_token=${brief}`);
+  assert.equal(status, 101);
+  socket.on('error', () => {});
+  await new Promise((resolve) => socket.on('close', resolve));
+  assert.ok(Date.now() / 1000 >= jwt.decode(brief).exp - 0.1);
 });
 
 test('websocket upgrade refused by the service passes its status through', async () => {

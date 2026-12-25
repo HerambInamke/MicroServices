@@ -24,6 +24,7 @@ function requireEnv(name) {
 const app = createApp({
   secret: requireEnv('JWT_SECRET'),
   rateLimitPerMinute: Number(process.env.RATE_LIMIT_PER_MINUTE) || 300,
+  authRateLimitPerMinute: Number(process.env.AUTH_RATE_LIMIT_PER_MINUTE) || 30,
   countHits: hitCounter(process.env.REDIS_URL),
   trustProxy: process.env.TRUST_PROXY,
   services: {
@@ -47,4 +48,11 @@ const app = createApp({
 const server = app.listen(PORT, () => {
   console.log(`API Gateway listening on port ${PORT}`);
 });
-server.on('upgrade', app.upgrade);
+// An async handler's rejection would otherwise end the process.
+server.on('upgrade', (req, socket, head) => app.upgrade(req, socket, head).catch(() => socket.destroy()));
+
+// Let requests in flight finish. Open WebSockets never do, so leave before Docker's 10s kill either way.
+process.on('SIGTERM', () => {
+  server.close(() => process.exit(0));
+  setTimeout(() => process.exit(0), 8000);
+});

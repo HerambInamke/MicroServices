@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -26,8 +27,9 @@ type User struct {
 }
 
 type Store interface {
+	// CreateUser expects a lowercase email; one that differs from an existing account's only in case is a duplicate.
 	CreateUser(ctx context.Context, u User) (User, error)
-	// FindUser looks a user up by email, or by phone when email is empty.
+	// FindUser looks a user up by email in any letter case, or by phone when email is empty.
 	FindUser(ctx context.Context, email, phone string) (User, error)
 	GetUser(ctx context.Context, id string) (User, error)
 	// SetWallet links address to the user; an empty address unlinks.
@@ -80,11 +82,15 @@ func isInvalidUUID(err error) bool {
 }
 
 func (s *pgStore) CreateUser(ctx context.Context, u User) (User, error) {
+	// Accounts from before emails were lowercased may be mixed-case, which the UNIQUE constraint alone would miss.
 	row := s.pool.QueryRow(ctx,
-		`INSERT INTO users (email, phone, password_hash, role) VALUES ($1, NULLIF($2, ''), $3, $4) RETURNING `+userCols,
+		`INSERT INTO users (email, phone, password_hash, role)
+		SELECT $1::text, NULLIF($2::text, ''), $3::text, $4::text
+		WHERE NOT EXISTS (SELECT 1 FROM users WHERE lower(email) = $1::text)
+		RETURNING `+userCols,
 		u.Email, u.Phone, u.PasswordHash, u.Role)
 	out, err := scanUser(row)
-	if isUniqueViolation(err) {
+	if isUniqueViolation(err) || errors.Is(err, ErrNotFound) {
 		return User{}, ErrDuplicate
 	}
 	return out, err
@@ -92,7 +98,10 @@ func (s *pgStore) CreateUser(ctx context.Context, u User) (User, error) {
 
 func (s *pgStore) FindUser(ctx context.Context, email, phone string) (User, error) {
 	if email != "" {
-		return scanUser(s.pool.QueryRow(ctx, `SELECT `+userCols+` FROM users WHERE email = $1`, email))
+		// Old accounts can differ only in case, so the exact spelling wins.
+		return scanUser(s.pool.QueryRow(ctx,
+			`SELECT `+userCols+` FROM users WHERE email = $1 OR lower(email) = $2 ORDER BY (email = $1) DESC, created_at LIMIT 1`,
+			email, strings.ToLower(email)))
 	}
 	return scanUser(s.pool.QueryRow(ctx, `SELECT `+userCols+` FROM users WHERE phone = $1`, phone))
 }
@@ -148,10 +157,18 @@ func (s *pgStore) RevokeRefresh(ctx context.Context, jti, userID string) error {
 	return s.exec(ctx, `UPDATE refresh_tokens SET revoked = true WHERE jti = $1 AND user_id = $2`, jti, userID)
 }
 
+// pruneRefresh deletes refresh tokens that have expired and so can never be used again.
+func (s *pgStore) pruneRefresh(ctx context.Context) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM refresh_tokens WHERE expires_at < now()`)
+	return err
+}
+
 // seedAdmin creates the admin account once; admins can't self-register.
 func (s *pgStore) seedAdmin(ctx context.Context, email, passwordHash string) error {
 	_, err := s.pool.Exec(ctx,
-		`INSERT INTO users (email, password_hash, role) VALUES ($1, $2, 'admin') ON CONFLICT (email) DO NOTHING`,
-		email, passwordHash)
+		`INSERT INTO users (email, password_hash, role)
+		SELECT $1::text, $2::text, 'admin' WHERE NOT EXISTS (SELECT 1 FROM users WHERE lower(email) = $1::text)
+		ON CONFLICT (email) DO NOTHING`,
+		strings.ToLower(email), passwordHash)
 	return err
 }
