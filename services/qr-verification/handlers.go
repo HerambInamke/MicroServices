@@ -15,7 +15,7 @@ import (
 type Server struct {
 	store   Store
 	ledger  Ledger
-	baseURL string // public gateway origin encoded into each QR code
+	baseURL string // public origin of the web app, encoded into each QR code
 }
 
 func (s *Server) routes() *mux.Router {
@@ -71,7 +71,8 @@ func newCode() string {
 	return base64.RawURLEncoding.EncodeToString(b)
 }
 
-func (s *Server) resolveURL(code string) string { return s.baseURL + "/api/v1/qr/" + code + "/resolve" }
+// resolveURL is the web page a scanning phone opens. Tags printed before it existed hold the API's /resolve URL instead.
+func (s *Server) resolveURL(code string) string { return s.baseURL + "/verify/" + code }
 
 func (s *Server) generate(w http.ResponseWriter, r *http.Request, userID string) {
 	pieceID := mux.Vars(r)["pieceId"]

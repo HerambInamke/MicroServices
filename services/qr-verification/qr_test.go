@@ -94,7 +94,7 @@ func (f *fakeLedger) History(ctx context.Context, id string) (json.RawMessage, e
 func newTestServer() (*Server, *fakeStore, *fakeLedger) {
 	st := &fakeStore{byPiece: map[string]Record{}}
 	led := &fakeLedger{pieces: map[string]LedgerPiece{"p1": {ID: "p1", OwnerID: "w1", EventCount: 1}}}
-	return &Server{store: st, ledger: led, baseURL: "http://gw.test"}, st, led
+	return &Server{store: st, ledger: led, baseURL: "http://web.test"}, st, led
 }
 
 func do(t *testing.T, s *Server, method, path, userID string) (int, map[string]any) {
@@ -120,7 +120,7 @@ func TestGenerateByOwner(t *testing.T) {
 	}
 	data := env["data"].(map[string]any)
 	qr := data["code"].(string)
-	if len(qr) != 22 || data["resolveUrl"] != "http://gw.test/api/v1/qr/"+qr+"/resolve" {
+	if len(qr) != 22 || data["resolveUrl"] != "http://web.test/verify/"+qr {
 		t.Fatalf("unexpected code payload: %v", data)
 	}
 	png, err := base64.StdEncoding.DecodeString(data["pngBase64"].(string))
@@ -283,8 +283,27 @@ func TestPGStore(t *testing.T) {
 	if err := s.LogScan(ctx, "nope"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("scan of unknown code: want ErrNotFound, got %v", err)
 	}
+	// The endpoint is public: hammering one code stores one scan a minute, and still answers success.
+	if err := s.LogScan(ctx, "c1"); err != nil {
+		t.Fatal(err)
+	}
+	countScans := func(want int) {
+		t.Helper()
+		var n int
+		if err := s.pool.QueryRow(ctx, `SELECT count(*) FROM scans WHERE qr_code = 'c1'`).Scan(&n); err != nil || n != want {
+			t.Fatalf("want %d stored scans, got %d (%v)", want, n, err)
+		}
+	}
+	countScans(1)
+	if _, err := s.pool.Exec(ctx, `UPDATE scans SET scanned_at = now() - interval '61 seconds'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.LogScan(ctx, "c1"); err != nil {
+		t.Fatal(err)
+	}
+	countScans(2)
 	var owner string
-	if err := s.pool.QueryRow(ctx, `SELECT owner_id FROM scans WHERE qr_code = 'c1'`).Scan(&owner); err != nil || owner != "w1" {
+	if err := s.pool.QueryRow(ctx, `SELECT DISTINCT owner_id FROM scans WHERE qr_code = 'c1'`).Scan(&owner); err != nil || owner != "w1" {
 		t.Fatalf("scan not attributed to the owner: %q %v", owner, err)
 	}
 
