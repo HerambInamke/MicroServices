@@ -133,14 +133,17 @@ dialog::backdrop { background: #06434acc; }
 .dialog-body { padding: 1.5rem; display: grid; gap: 1.1rem; }
 .dialog-head { display: flex; justify-content: space-between; align-items: center; gap: 1rem; }
 
-@media (max-width: 720px) {
-  :root { --gap: 1rem; }
+/* The menu takes its own row before its words would break. */
+@media (max-width: 1080px) {
   .top nav { order: 3; flex-basis: 100%; flex-wrap: wrap; margin-inline: -0.5rem; }
   .top nav a { white-space: nowrap; }
   .account-menu, .top-row > .button { margin-left: auto; }
   .top-row { column-gap: 0.5rem; }
   .top nav a { padding-inline: 0.5rem; }
   .account-menu summary { max-width: 9rem; }
+}
+@media (max-width: 720px) {
+  :root { --gap: 1rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
