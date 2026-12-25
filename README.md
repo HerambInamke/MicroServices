@@ -45,7 +45,7 @@ Rust and Solidity, each owning its own datastore and talking over HTTP (through 
 ```
    clients (web / mobile / curl): HTTP + WebSocket, JWT bearer
                  │
-                 ▼  :3000, the only published port
+                 ▼  :3000, the only API entry point
         ┌─────────────────┐
         │   api-gateway   │  verifies JWT → sets X-User-Id / X-User-Role,
         │     (Node)      │  rate-limits, proxies HTTP and WebSocket
@@ -89,7 +89,8 @@ Each service folder has its own `README.md` with endpoints, events, configuratio
 |---|---|---|
 | `order.placed`, `order.status.changed`, `payment.completed` | order-payment | notifications, analytics, reviews (`status.changed`) |
 | `product.changed` (keyed by product id) | wholesale-catalog | search, analytics |
-| `piece.registered`, `piece.handoff.signed` | provenance-ledger | notifications (handoff) |
+| `piece.registered`, `piece.handoff.offered`, `piece.handoff.signed` | provenance-ledger | notifications (offered, signed) |
+| `design.changed` (keyed by design id) | counterfeit-detection | search |
 | `chat.message.sent`, `chat.offer.updated` | chat | notifications |
 
 Every event uses the envelope in `schemas/events.json` (`eventId, timestamp, sourceService, eventType, payload`).
@@ -103,7 +104,7 @@ Public (no token): `POST /auth/signup|login|refresh`, `GET /profiles…`, `GET /
 `GET /trust-score/:wholesalerId`, `POST /payments/webhook` (Razorpay signature).
 
 Everything else needs `Authorization: Bearer <accessToken>`:
-orders and payments, profiles/products writes, pieces and handoffs, designs register/match, inventory updates,
+orders and payments, profiles/products writes, pieces and handoffs, `GET /pieces/mine`, designs register/match, inventory updates,
 `GET /analytics/seller/:id/summary`, `GET /notifications`, `PATCH /notifications/:id/read`,
 `/chat/threads…` (create, list, messages, offers, respond), `POST /reviews`.
 
@@ -145,7 +146,8 @@ docker compose down -v                    # stop and wipe all data
 
 Logging in as the seeded admin: `POST /api/v1/auth/login {"email": ADMIN_EMAIL, "password": ADMIN_PASSWORD}`.
 
-Web app (React SPA against the gateway): see [`apps/web/README.md`](apps/web/README.md).
+The web app is at http://localhost:8080 (container `web`, same origin as the API). To work on it with hot reload,
+see [`apps/web/README.md`](apps/web/README.md).
 
 ---
 
@@ -175,10 +177,11 @@ The database passwords are applied when a data volume is **first** created. Chan
 |---|---|---|
 | `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` | Payments (dashboard.razorpay.com → API keys, test mode first) | `POST /orders/:id/payment` answers 503 `PAYMENTS_NOT_CONFIGURED`. Orders can still be placed and confirmed, but not paid, so not shipped, delivered or reviewed. |
 | `RAZORPAY_WEBHOOK_SECRET` | Razorpay webhook → order `paid`. Create the webhook in the Razorpay dashboard pointing at `https://<your-domain>/api/v1/payments/webhook`, events `payment.captured`, `payment.failed` | Webhook answers 503. |
-| `PUBLIC_BASE_URL` | Origin printed into QR codes, e.g. `https://provenance.example.com` | Defaults to `http://localhost:3000`, so printed QR codes only work locally. |
+| `PUBLIC_BASE_URL` | Origin of the web app, printed into QR codes, e.g. `https://provenance.example.com` | Defaults to `http://localhost:8080`, so printed QR codes only work locally. |
+| `UNPAID_ORDER_HOURS` | Hours until an unpaid order is cancelled and its stock released (only while payments are configured) | 72 |
 | `CHAIN_RPC_URL`, `RELAYER_KEY`, `CONTRACT_ADDRESS` | Real chain (e.g. Polygon Amoy `https://rpc-amoy.polygon.technology`, a funded relayer private key, the deployed `ProvenanceRegistry` address) | Uses the local Anvil chain with its well-known dev key. **Never use the default key on a real network.** |
 | `MATCH_THRESHOLD` | Counterfeit match cut-off (0–1) | Placeholder 0.9 until calibrated on real photos. |
-| `RATE_LIMIT_PER_MINUTE` | Gateway requests per IP per minute | 300. |
+| `RATE_LIMIT_PER_MINUTE`, `AUTH_RATE_LIMIT_PER_MINUTE` | Gateway requests, and login or signup attempts, per IP per minute | 300 and 30. |
 
 ### Example production `.env`
 
@@ -217,27 +220,31 @@ The compose file runs the whole platform on one machine (a VM with 4+ vCPU and 1
    (WebSocket upgrades for `/api/v1/ws/` pass through) and sets `TRUST_PROXY=1` so the gateway rate-limits
    per client IP from `X-Forwarded-For`, gives every datastore a named data volume, and refuses to
    start while any of `JWT_SECRET`, `ADMIN_PASSWORD`, `POSTGRES_PASSWORD`, `MONGO_PASSWORD`, `MINIO_PASSWORD`,
-   `CLICKHOUSE_PASSWORD`, `IMMUDB_PASSWORD`, `PUBLIC_BASE_URL`, `DOMAIN` is unset.
+   `CLICKHOUSE_PASSWORD`, `IMMUDB_PASSWORD`, `PUBLIC_BASE_URL`, `DOMAIN`, `ADMIN_EMAIL`, `CHAIN_RPC_URL`,
+   `RELAYER_KEY`, `CONTRACT_ADDRESS` is unset.
    Check what will be published with `docker compose -f docker-compose.yml -f docker-compose.prod.yml config`.
 4. Open only 80/443 (TCP, plus 443/UDP for HTTP/3) in the server firewall.
-5. `curl https://<domain>/api/v1/health`.
+5. Open `https://<domain>` (web app) and `curl https://<domain>/api/v1/health` (API).
 6. Point the Razorpay webhook at `https://<domain>/api/v1/payments/webhook`.
-7. For the real chain: deploy `contracts/src/ProvenanceRegistry.sol` with Foundry (`contracts/deploy.sh`),
-   set `CHAIN_RPC_URL`, `RELAYER_KEY`, `CONTRACT_ADDRESS`, and remove the `anvil` / `contract-deploy`
-   dependency from `provenance-ledger` in compose.
+7. Choose the chain before launch (`.env.example`, "Provenance chain"): the bundled private chain, kept in a volume,
+   or a public one. For a public chain, `contract-deploy` deploys `ProvenanceRegistry` with your funded `RELAYER_KEY` and
+   prints the `CONTRACT_ADDRESS` and `CONTRACT_DEPLOY_BLOCK` to set. It refuses Anvil's public dev key there.
+   Pieces recorded on one chain do not verify on another.
 8. Backups: with the prod override, Postgres, Mongo, MinIO, immudb, ClickHouse, Redis, Elasticsearch,
    Weaviate and Caddy's certificates live in named volumes (`docker volume ls`), so `down` + `up` keeps them
    (`down -v` deletes them). `scripts/backup-volumes.sh <dir>` stops the stack, tars every named volume into
    `<dir>/<timestamp>/`, and starts the stack again (run it nightly from cron; restore steps are in the script).
-   Or move to managed databases by changing the URLs in compose. The local Anvil chain has no volume; use a
-   real chain in production (step 7).
+   Or move to managed databases by changing the URLs in compose.
 
 Known limits worth knowing before going live:
-- The gateway rate limiter is in memory, per gateway instance.
-- Events are published after the database write without an outbox: if Kafka is down at that moment the
-  event is lost (the main data is safe; inbox/search/analytics miss it).
-- Counterfeit matching threshold is uncalibrated (see `tasks/open-items.md` locally).
-- There is no frontend yet; this is the API platform.
+- There is no password reset or email verification: both need an email provider.
+- Refunds are manual. A payment captured for an order that was already cancelled is marked `refund_due` on the order;
+  refund it from the Razorpay dashboard.
+- Counterfeit matching is uncalibrated, so the web app shows similar designs, never a genuine/counterfeit verdict.
+- Provenance proves who held a piece after it was registered. It cannot prove that the first registration was honest:
+  anyone can sign up as a weaver. Business names, GSTINs and certifications are self-declared.
+- On the private chain, whoever runs the server can rewrite history; a public chain removes that trust.
+- Everything runs on one machine: no failover, and an update restarts services.
 
 ---
 
@@ -277,7 +284,8 @@ Windows Git Bash: prefix `docker run` with `MSYS_NO_PATHCONV=1` and use `$(pwd -
 services/<name>/     one folder per service: code, tests, Dockerfile
 contracts/           ProvenanceRegistry smart contract (Foundry) + deploy script
 schemas/events.json  Kafka event envelope
-infra/               Postgres init (one database per service)
+apps/web/            React web app
+infra/               Postgres init (one database per service), Caddy
 scripts/smoke.mjs    end-to-end test through the gateway
 docker-compose.yml   the whole platform
 .env.example         configuration template
