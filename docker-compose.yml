@@ -167,6 +167,7 @@ services:
     environment:
       - PORT=3000
       - RATE_LIMIT_PER_MINUTE=${RATE_LIMIT_PER_MINUTE:-300}
+      - AUTH_RATE_LIMIT_PER_MINUTE=${AUTH_RATE_LIMIT_PER_MINUTE:-30}
       - REDIS_URL=redis://redis:6379/3
       - JWT_SECRET=${JWT_SECRET:-dev-only-change-me}
       - AUTH_URL=http://auth-identity:8081
