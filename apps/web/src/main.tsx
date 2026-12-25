@@ -1,4 +1,4 @@
-import { Component, lazy, StrictMode, Suspense, useEffect, useRef, type ReactNode } from 'react';
+import { Component, Fragment, lazy, StrictMode, Suspense, useEffect, useRef, type ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import { BrowserRouter, Link, Navigate, NavLink, Route, Routes, useLocation, useNavigate } from 'react-router-dom';
 import '@fontsource-variable/anek-latin/wdth.css';
@@ -90,7 +90,7 @@ function Private({ roles, children }: { roles?: string[]; children: ReactNode })
   if (roles && !roles.includes(session.user.role)) {
     return <Empty title="This page is for another kind of account"><p>You are signed in as a {ROLE_LABEL[session.user.role]?.toLowerCase()}. It is open to: {roles.map((r) => ROLE_LABEL[r].toLowerCase()).join(', ')}.</p></Empty>;
   }
-  return children;
+  return <Fragment key={session.user.id}>{children}</Fragment>; // another account starts from an empty page
 }
 
 // A crashed page (or a chunk replaced by a new deploy) must not blank the whole app.
@@ -105,10 +105,27 @@ class Boundary extends Component<{ children: ReactNode }, { failed: boolean }> {
   }
 }
 
+const homeTitle = document.title;
+
 function App() {
   const { pathname } = useLocation();
+  const session = useSession();
+  const shown = useRef(pathname);
   useEffect(() => {
     window.scrollTo(0, 0);
+    const main = document.getElementById('main')!;
+    // Screen readers announce a new page by its title and the focus moving, which a client-side route does not do.
+    if (shown.current !== pathname) main.focus({ preventScroll: true });
+    shown.current = pathname;
+    const setTitle = () => {
+      const heading = pathname === '/' ? null : main.querySelector('h1')?.textContent;
+      const title = heading ? `${heading} | Provenance` : homeTitle;
+      if (document.title !== title) document.title = title;
+    };
+    setTitle();
+    const headings = new MutationObserver(setTitle); // headings arrive with the page's data
+    headings.observe(main, { childList: true, subtree: true, characterData: true });
+    return () => headings.disconnect();
   }, [pathname]);
   const trade = ['wholesaler', 'retailer'];
   return (
@@ -137,7 +154,7 @@ function App() {
               <Route path="/admin" element={<Private roles={['admin']}><Admin /></Private>} />
               <Route path="/pieces" element={<Private><Pieces /></Private>} />
               <Route path="/pieces/new" element={<Private roles={['weaver']}><PieceNew /></Private>} />
-              <Route path="/pieces/:id" element={<Piece />} />
+              <Route path="/pieces/:id" element={<Piece key={session?.user.id} />} />
               <Route path="/signing-key" element={<Private><SigningKey /></Private>} />
               <Route path="/check-design" element={<Private><CheckDesign /></Private>} />
               <Route path="*" element={<Empty title="There is no page here"><Link to="/catalog">Browse sarees</Link></Empty>} />

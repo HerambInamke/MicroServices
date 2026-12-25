@@ -70,6 +70,7 @@ ul[class], ol[class] { list-style: none; padding: 0; }
 .account-menu div a, .account-menu div button { color: var(--ink); text-align: left; background: none; border: 0; padding: 0.6rem 0.75rem; border-radius: 4px; font-weight: 500; }
 .account-menu div a:hover, .account-menu div button:hover { background: var(--mayil-mist); }
 main { max-width: var(--wide); margin: 0 auto; padding: 2.25rem var(--gap) 5rem; min-height: 70vh; }
+main:focus { outline: none; }
 main:has(> .bleed) { max-width: none; padding: 0; }
 .foot { background: var(--mayil); color: #d5e6e5; }
 .foot::before { transform: scaleY(-1); translate: 0 -10px; }

@@ -153,6 +153,33 @@ test('logout with an expired access token renews first so the refresh token is r
   expect(calls[1]).toMatchObject({ auth: 'Bearer a2', body: { refreshToken: 'r2' } });
 });
 
+const signIn = (id: string, n: number) =>
+  localStorage.setItem('session', JSON.stringify({ accessToken: `a${n}`, refreshToken: `r${n}`, user: { id, email: 'x@y.z', role: 'retailer' } }));
+
+test('a logout in another tab during a refresh stays logged out, and the new tokens are revoked', async () => {
+  const mod = await loggedIn();
+  handler = (c) => {
+    if (c.path !== '/auth/refresh') return c.path === '/auth/logout' ? ok({}) : fail(401, 'UNAUTHORIZED');
+    localStorage.removeItem('session');
+    return ok({ accessToken: 'a2', refreshToken: 'r2' });
+  };
+  await expect(mod.api('POST', '/orders', {})).rejects.toMatchObject({ status: 401 });
+  expect(mod.getSession()).toBeNull();
+  expect(localStorage.getItem('session')).toBeNull();
+  expect(calls.find((c) => c.path === '/auth/logout')?.body).toEqual({ refreshToken: 'r2' });
+});
+
+test('a write is not sent again as the account another tab switched to', async () => {
+  const mod = await loggedIn();
+  handler = () => {
+    signIn('u2', 9);
+    return fail(401, 'UNAUTHORIZED');
+  };
+  await expect(mod.api('POST', '/orders', {})).rejects.toMatchObject({ status: 401 });
+  expect(calls).toHaveLength(1);
+  expect(mod.getSession()?.user.id).toBe('u2');
+});
+
 test('listeners of one path share a socket, and poke reaches them all', async () => {
   const mod = await loggedIn();
   const opened: any[] = [];

@@ -83,8 +83,15 @@ function refresh(s: Session): Promise<Session | null> {
     .then(
       (t: Tokens) => {
         const next = { ...s, ...t };
-        setSession(next);
-        return next;
+        const now = stored();
+        if (now?.refreshToken === s.refreshToken) {
+          setSession(next);
+          return next;
+        }
+        // Another tab logged out or changed account meanwhile: that wins, and the new pair must not stay valid.
+        send('POST', '/auth/logout', { refreshToken: next.refreshToken }, next.accessToken).catch(() => {});
+        setSession(now);
+        return now;
       },
       (err) => {
         // Lost a race with another tab that rotated the same refresh token: use its session.
@@ -110,8 +117,8 @@ export async function apiFull<T>(method: string, path: string, body?: unknown): 
   } catch (err) {
     if (!(err instanceof ApiError && err.status === 401 && s)) throw err;
     const next = newerThan(s) ?? (await refresh(s));
-    // Logged out: public pages still work without a token, private ones answer 401 again.
-    if (!next && method !== 'GET') throw err;
+    // Logged out, or another account in another tab: reads go on as that visitor, a write must not be sent for them.
+    if (method !== 'GET' && next?.user.id !== s.user.id) throw err;
     return request(method, path, body, next?.accessToken);
   }
 }
