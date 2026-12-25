@@ -88,6 +88,12 @@ func (s *pgStore) ApplyHandoff(ctx context.Context, pieceID, ownerID string, eve
 	return err
 }
 
+// PruneScans deletes scans older than a year.
+func (s *pgStore) PruneScans(ctx context.Context) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM scans WHERE scanned_at < now() - interval '1 year'`)
+	return err
+}
+
 func (s *pgStore) LogScan(ctx context.Context, code string) error {
 	// Anyone can call this without logging in, so a repeat within a minute is not stored: one caller can neither
 	// inflate a piece's scans nor fill the table.

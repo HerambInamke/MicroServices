@@ -17,9 +17,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/codenotary/immudb/pkg/api/schema"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/google/uuid"
+	"google.golang.org/protobuf/types/known/emptypb"
 )
 
 type fakeStore struct {
@@ -94,8 +96,15 @@ func (f *fakeStore) Get(_ context.Context, id string) (Piece, error) {
 
 func (f *fakeStore) Update(_ context.Context, pp *Piece, e *Event, out *Outgoing) error {
 	p := *pp
-	if _, ok := f.pieces[p.ID]; !ok {
+	cur, ok := f.pieces[p.ID]
+	if !ok {
 		return ErrNotFound
+	}
+	if cur.Rev != p.Rev {
+		return ErrConflict
+	}
+	if e == nil && out != nil {
+		f.outbox[string(offerKey(p))] = *out
 	}
 	if e != nil {
 		if e.Index != len(f.events[p.ID]) {
@@ -104,8 +113,32 @@ func (f *fakeStore) Update(_ context.Context, pp *Piece, e *Event, out *Outgoing
 		f.events[p.ID] = append(f.events[p.ID], *e)
 		f.outbox[string(outboxKey(p.ID, e.Index))] = *out
 	}
+	p.Rev++
+	pp.Rev = p.Rev
 	f.pieces[p.ID] = p
 	return nil
+}
+
+func (f *fakeStore) Mine(_ context.Context, userID string) (owned, incoming []Piece, err error) {
+	for _, p := range f.pieces {
+		if p.OwnerID == userID {
+			owned = append(owned, p)
+		}
+		if p.Pending != nil && p.Pending.ToUserID == userID {
+			incoming = append(incoming, p)
+		}
+	}
+	return owned, incoming, nil
+}
+
+func (f *fakeStore) Accepting(_ context.Context) ([]Piece, error) {
+	var out []Piece
+	for _, p := range f.pieces {
+		if p.Pending != nil && p.Pending.Claim != nil {
+			out = append(out, p)
+		}
+	}
+	return out, nil
 }
 
 type fakeUsers map[string]User
@@ -126,6 +159,7 @@ type fakeChain struct {
 	recorded map[[32]byte]string
 	pieces   map[[32]byte][]ChainEvent
 	fail     bool
+	lost     bool // records, but the caller never hears back
 }
 
 func (f *fakeChain) Record(_ context.Context, pieceID [32]byte, role string, dataHash [32]byte, sig []byte) (string, error) {
@@ -142,6 +176,9 @@ func (f *fakeChain) Record(_ context.Context, pieceID [32]byte, role string, dat
 	tx := "0xtx" + strconv.Itoa(len(f.recorded)+1)
 	f.recorded[dataHash] = tx
 	f.pieces[pieceID] = append(f.pieces[pieceID], ChainEvent{Actor: actor, Role: role, DataHash: dataHash})
+	if f.lost {
+		return "", errUnconfirmed
+	}
 	return tx, nil
 }
 
@@ -222,6 +259,10 @@ func TestRegisterValidatesBody(t *testing.T) {
 	long := `{"description":"` + string(bytes.Repeat([]byte("x"), 1001)) + `"}`
 	if code, _ := do(t, s, "POST", "/pieces", "w1", "weaver", long); code != http.StatusBadRequest {
 		t.Fatalf("long description: want 400, got %d", code)
+	}
+	hindi := `{"description":"` + strings.Repeat("स", 1000) + `"}` // 3 bytes each
+	if code, _ := do(t, s, "POST", "/pieces", "w1", "weaver", hindi); code != http.StatusCreated {
+		t.Fatalf("1000 non-ASCII characters: want 201, got %d", code)
 	}
 }
 
@@ -374,7 +415,14 @@ func newImmuHandoff(t *testing.T) *immuHandoff {
 	if err := st.Create(ctx, p, Event{Type: "registered", Role: "weaver", UserID: "w1"}, newOutgoing("piece.registered", "PieceRegistered", p.ID, map[string]any{})); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() { st.Sent(ctx, outboxKey(p.ID, 0)); st.Sent(ctx, outboxKey(p.ID, 1)) })
+	t.Cleanup(func() {
+		pending, _ := st.Pending(ctx, 1000)
+		for _, e := range pending {
+			if e.Key == p.ID {
+				st.Sent(ctx, e.StoreKey)
+			}
+		}
+	})
 	key, _ := crypto.GenerateKey()
 	users := fakeUsers{
 		"w1": {ID: "w1", Role: "weaver"},
@@ -466,6 +514,160 @@ func TestRedirectDuringAcceptConflicts(t *testing.T) {
 	}
 	if got, err := f.st.Get(context.Background(), f.pieceID); err != nil || got.OwnerID != "d1" || got.Pending != nil {
 		t.Fatalf("handoff not mirrored: %+v (%v)", got, err)
+	}
+}
+
+// indexEntries lists the live index keys that point at a piece.
+func indexEntries(t *testing.T, st *immuStore, pieceID string) []string {
+	t.Helper()
+	var keys []string
+	for _, prefix := range []string{"owned:", "offered:", "accepting:"} {
+		list, err := st.c.Scan(context.Background(), &schema.ScanRequest{Prefix: []byte(prefix), Limit: 1000})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range list.Entries {
+			if string(e.Value) == pieceID {
+				keys = append(keys, string(e.Key))
+			}
+		}
+	}
+	return keys
+}
+
+func ids(pieces []Piece) string {
+	out := []string{}
+	for _, p := range pieces {
+		out = append(out, p.ID)
+	}
+	return strings.Join(out, ",")
+}
+
+// The index follows a piece through offer, redirect, withdrawal and handoff, leaving no old entries behind.
+func TestImmuMine(t *testing.T) {
+	f := newImmuHandoff(t)
+	ctx := context.Background()
+	expect := func(step string, want ...string) {
+		t.Helper()
+		got := indexEntries(t, f.st, f.pieceID)
+		ok := len(got) == len(want)
+		for i := 0; ok && i < len(want); i++ {
+			ok = strings.HasPrefix(got[i], want[i])
+		}
+		if !ok {
+			t.Fatalf("%s: want index %v, got %v", step, want, got)
+		}
+	}
+	expect("registered", "owned:w1:")
+	f.offer(t, "h1")
+	expect("offered", "owned:w1:", "offered:h1:")
+	f.offer(t, "d1")
+	expect("redirected", "owned:w1:", "offered:d1:")
+	if code, env := do(t, f.s, "DELETE", "/pieces/"+f.pieceID+"/handoffs", "w1", "weaver", ""); code != http.StatusOK {
+		t.Fatalf("withdraw: %d %v", code, env)
+	}
+	expect("withdrawn", "owned:w1:")
+	hash := f.offer(t, "d1")
+	if _, incoming, err := f.st.Mine(ctx, "d1"); err != nil || !strings.Contains(ids(incoming), f.pieceID) {
+		t.Fatalf("offer missing from the recipient's list: %v (%v)", ids(incoming), err)
+	}
+	f.s.chain = hookChain{Chain: f.s.chain, before: func() {
+		expect("accepting", "owned:w1:", "offered:d1:", "accepting:")
+		if claimed, err := f.st.Accepting(ctx); err != nil || !strings.Contains(ids(claimed), f.pieceID) {
+			t.Errorf("claimed piece not listed: %v (%v)", ids(claimed), err)
+		}
+	}}
+	if code, env := do(t, f.s, "POST", "/pieces/"+f.pieceID+"/handoffs/accept", "d1", "dye-house", `{"signature":"`+personalSign(t, f.dyeKey, hash)+`"}`); code != http.StatusOK {
+		t.Fatalf("accept: %d %v", code, env)
+	}
+	expect("handed off", "owned:d1:")
+
+	// Offer events: one per offer, in order, between the registration's and the handoff's.
+	pending, err := f.st.Pending(ctx, 1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var topics []string
+	for _, e := range pending {
+		if e.Key == f.pieceID {
+			topics = append(topics, e.Topic+" "+toUser(t, e.Outgoing))
+		}
+	}
+	if got := strings.Join(topics, ", "); got != "piece.registered , piece.handoff.offered h1, piece.handoff.offered d1, piece.handoff.offered d1, piece.handoff.signed d1" {
+		t.Fatalf("outbox order: %s", got)
+	}
+
+	// A history entry is not a piece.
+	if _, err := f.st.Get(ctx, f.pieceID+":event:000000"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("history entry read as a piece: %v", err)
+	}
+}
+
+func toUser(t *testing.T, o Outgoing) string {
+	t.Helper()
+	var env struct{ Payload struct{ ToUserID string } }
+	if err := json.Unmarshal(o.Value, &env); err != nil {
+		t.Fatal(err)
+	}
+	return env.Payload.ToUserID
+}
+
+// Pieces written before the index existed get it on startup, newest first, and a second run writes nothing.
+func TestImmuBackfillIndex(t *testing.T) {
+	f := newImmuHandoff(t)
+	ctx := context.Background()
+	owner, to := uuid.NewString(), uuid.NewString()
+	now := time.Now().UTC()
+	older := Piece{ID: uuid.NewString(), OwnerID: owner, OwnerRole: "weaver", EventCount: 1, CreatedAt: now.Add(-time.Hour)}
+	newer := Piece{ID: uuid.NewString(), OwnerID: owner, OwnerRole: "weaver", EventCount: 1, CreatedAt: now, Pending: &Offer{FromUserID: owner, ToUserID: to, OfferedAt: now}}
+	for _, p := range []Piece{newer, older} {
+		pb, _ := json.Marshal(p)
+		eb, _ := json.Marshal(Event{Type: "registered"})
+		if _, err := f.st.c.SetAll(ctx, &schema.SetRequest{KVs: []*schema.KeyValue{{Key: pieceKey(p.ID), Value: pb}, {Key: eventKey(p.ID, 0), Value: eb}}}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	defer func(n uint64) { historyPage = n }(historyPage)
+	historyPage = 2 // force several pages
+	if err := f.st.backfillIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if owned, _, err := f.st.Mine(ctx, owner); err != nil || ids(owned) != newer.ID+","+older.ID {
+		t.Fatalf("owned: %v (%v)", ids(owned), err)
+	}
+	if owned, incoming, err := f.st.Mine(ctx, to); err != nil || len(owned) != 0 || ids(incoming) != newer.ID {
+		t.Fatalf("incoming: %v (%v)", ids(incoming), err)
+	}
+	before, err := f.st.c.CurrentState(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.st.backfillIndex(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := f.st.c.CurrentState(ctx); err != nil || after.TxId != before.TxId {
+		t.Fatalf("second backfill wrote to immudb: tx %d -> %v (%v)", before.TxId, after, err)
+	}
+}
+
+// Closing the session on the server is what an immudb restart does to us.
+func TestImmuSessionLost(t *testing.T) {
+	f := newImmuHandoff(t)
+	other, err := newImmuStore(context.Background(), os.Getenv("TEST_IMMUDB_HOST"), "immudb", "immudb", "defaultdb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.Pending(context.Background(), 1); sessionLost(err) || err != nil {
+		t.Fatalf("live session: %v", err)
+	}
+	if _, err := other.c.GetServiceClient().CloseSession(context.Background(), &emptypb.Empty{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.Pending(context.Background(), 1); !sessionLost(err) {
+		t.Fatalf("lost session not recognised: %v", err)
+	}
+	if _, err := f.st.Get(context.Background(), uuid.NewString()); sessionLost(err) {
+		t.Fatal("a missing key is not a lost session")
 	}
 }
 

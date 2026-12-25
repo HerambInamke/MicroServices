@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/google/uuid"
@@ -27,10 +28,12 @@ func (s *Server) routes() *mux.Router {
 	r := mux.NewRouter()
 	r.HandleFunc("/health", healthHandler).Methods("GET")
 	r.HandleFunc("/pieces", s.authed(s.register)).Methods("POST")
+	r.HandleFunc("/pieces/mine", s.authed(s.mine)).Methods("GET") // before /pieces/{id}, which would match it
 	r.HandleFunc("/pieces/{id}", s.get).Methods("GET")
 	r.HandleFunc("/pieces/{id}/history", s.history).Methods("GET")
 	r.HandleFunc("/pieces/{id}/verify", s.verify).Methods("GET")
 	r.HandleFunc("/pieces/{id}/handoffs", s.authed(s.offer)).Methods("POST")
+	r.HandleFunc("/pieces/{id}/handoffs", s.authed(s.withdraw)).Methods("DELETE")
 	r.HandleFunc("/pieces/{id}/handoffs/accept", s.authed(s.accept)).Methods("POST")
 	return r
 }
@@ -78,7 +81,7 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request, userID, role s
 		fail(w, http.StatusBadRequest, "INVALID_BODY", "body must be JSON with an optional numeric productId and a description")
 		return
 	}
-	if req.ProductID < 0 || len(req.Description) > 1000 {
+	if req.ProductID < 0 || utf8.RuneCountInString(req.Description) > 1000 {
 		fail(w, http.StatusBadRequest, "VALIDATION", "productId must be positive and description at most 1000 characters")
 		return
 	}
@@ -102,8 +105,41 @@ func (s *Server) register(w http.ResponseWriter, r *http.Request, userID, role s
 
 func (s *Server) get(w http.ResponseWriter, r *http.Request) {
 	if p, ok := s.getPiece(w, r, mux.Vars(r)["id"]); ok {
-		respond(w, http.StatusOK, p, "", "")
+		respond(w, http.StatusOK, view(p, r.Header.Get("X-User-Id")), "", "")
 	}
+}
+
+// view is the piece as userID ("" when anonymous) may see it: who a piece is being offered to is only the two
+// parties' business until the handoff is signed.
+func view(p Piece, userID string) Piece {
+	if p.Pending == nil {
+		return p
+	}
+	if userID != p.OwnerID && userID != p.Pending.ToUserID {
+		p.Pending = nil
+		return p
+	}
+	o := *p.Pending
+	o.Claim = nil
+	p.Pending = &o
+	return p
+}
+
+// mine lists what the caller owns and what is being offered to them.
+func (s *Server) mine(w http.ResponseWriter, r *http.Request, userID, _ string) {
+	owned, incoming, err := s.store.Mine(r.Context(), userID)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	views := func(pieces []Piece) []Piece {
+		out := make([]Piece, len(pieces)) // never nil, so an empty list is [] in JSON
+		for i, p := range pieces {
+			out[i] = view(p, userID)
+		}
+		return out
+	}
+	respond(w, http.StatusOK, map[string]any{"owned": views(owned), "incoming": views(incoming)}, "", "")
 }
 
 // getPiece loads a piece and answers 404/500 itself; ok is false when it already responded.
@@ -131,10 +167,11 @@ func (s *Server) history(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	respond(w, http.StatusOK, map[string]any{"piece": p, "events": events}, "", "")
+	respond(w, http.StatusOK, map[string]any{"piece": view(p, r.Header.Get("X-User-Id")), "events": events}, "", "")
 }
 
-// verify re-reads the contract and checks every mirrored handoff against it, in order.
+// verify re-reads the contract and checks every mirrored handoff against it, in order. It answers verified: false
+// only for a real mismatch; when it could not check, it fails with CHAIN_ERROR.
 func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
 	p, ok := s.getPiece(w, r, mux.Vars(r)["id"])
 	if !ok {
@@ -145,7 +182,9 @@ func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
 		internal(w, err)
 		return
 	}
-	onChain, err := s.chain.History(r.Context(), chainPieceID(p.ID))
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	onChain, err := s.chain.History(ctx, chainPieceID(p.ID))
 	if err != nil {
 		log.Printf("chain history for %s failed: %v", p.ID, err)
 		fail(w, http.StatusBadGateway, "CHAIN_ERROR", "could not read the contract")
@@ -157,7 +196,23 @@ func (s *Server) verify(w http.ResponseWriter, r *http.Request) {
 			handoffs = append(handoffs, e)
 		}
 	}
+	// An accept is on-chain before it is mirrored here; until then the extra entry is that handoff, not tampering.
+	if n := len(onChain); n == len(handoffs)+1 && p.Pending != nil && p.Pending.Accepting && common.Hash(onChain[n-1].DataHash) == common.HexToHash(p.Pending.DataHash) {
+		onChain = onChain[:n-1]
+	}
 	m := firstMismatch(handoffs, onChain)
+	if m != nil {
+		// A handoff that ran between the reads above looks like a mismatch too: check again if the piece moved.
+		now, err := s.store.Get(r.Context(), p.ID)
+		if err != nil {
+			internal(w, err)
+			return
+		}
+		if now.Rev != p.Rev {
+			s.verify(w, r)
+			return
+		}
+	}
 	respond(w, http.StatusOK, map[string]any{
 		"pieceId":       p.ID,
 		"verified":      m == nil,
@@ -237,7 +292,8 @@ func (s *Server) offer(w http.ResponseWriter, r *http.Request, userID, role stri
 	h := handoffHash(chainPieceID(p.ID), prev, userID, to.ID, to.Role)
 	// A new offer replaces any earlier one, so the owner can redirect an unaccepted handoff.
 	p.Pending = &Offer{FromUserID: userID, ToUserID: to.ID, Role: to.Role, DataHash: common.Hash(h).Hex(), OfferedAt: time.Now().UTC()}
-	err = s.store.Update(r.Context(), &p, nil, nil)
+	out := newOutgoing("piece.handoff.offered", "PieceHandoffOffered", p.ID, map[string]any{"pieceId": p.ID, "fromUserId": userID, "toUserId": to.ID})
+	err = s.store.Update(r.Context(), &p, nil, &out)
 	if errors.Is(err, ErrConflict) {
 		fail(w, http.StatusConflict, "CONCURRENT_CHANGE", "the piece changed while handing it off; reload it and try again")
 		return
@@ -248,6 +304,45 @@ func (s *Server) offer(w http.ResponseWriter, r *http.Request, userID, role stri
 	}
 	respond(w, http.StatusCreated, p, "", "")
 }
+
+// withdraw: the current owner takes back an offer nobody has accepted yet.
+func (s *Server) withdraw(w http.ResponseWriter, r *http.Request, userID, _ string) {
+	p, ok := s.getPiece(w, r, mux.Vars(r)["id"])
+	if !ok {
+		return
+	}
+	if p.OwnerID != userID {
+		fail(w, http.StatusForbidden, "NOT_OWNER", "only the current owner can withdraw the handoff")
+		return
+	}
+	if p.Pending == nil {
+		fail(w, http.StatusConflict, "NO_PENDING_HANDOFF", "this piece has no pending handoff")
+		return
+	}
+	if p.Pending.Accepting {
+		fail(w, http.StatusConflict, "HANDOFF_IN_PROGRESS", "the recipient is accepting the current offer")
+		return
+	}
+	p.Pending = nil
+	err := s.store.Update(r.Context(), &p, nil, nil)
+	if errors.Is(err, ErrConflict) {
+		fail(w, http.StatusConflict, "CONCURRENT_CHANGE", "the piece changed while withdrawing the handoff; reload it and try again")
+		return
+	}
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	respond(w, http.StatusOK, p, "", "")
+}
+
+const (
+	acceptTimeout = 2 * time.Minute
+	// chainTimeout is the chain's share of it, so there is time left to mirror a tx mined at the last moment.
+	chainTimeout = 100 * time.Second
+	// resumeAfter is longer than an accept can run, so resumeAccepts leaves live ones alone.
+	resumeAfter = 3 * time.Minute
+)
 
 // accept: the recipient confirms receipt by signing the offer's dataHash with their linked wallet.
 func (s *Server) accept(w http.ResponseWriter, r *http.Request, userID, role string) {
@@ -271,6 +366,10 @@ func (s *Server) accept(w http.ResponseWriter, r *http.Request, userID, role str
 		fail(w, http.StatusForbidden, "NOT_RECIPIENT", "the pending handoff is for another user")
 		return
 	}
+	if offer.Claim != nil {
+		fail(w, http.StatusConflict, "HANDOFF_IN_PROGRESS", "you already signed this handoff and it is being recorded; reload the piece in a few minutes")
+		return
+	}
 	if offer.Role != role {
 		fail(w, http.StatusConflict, "ROLE_CHANGED", "your role no longer matches the offer; ask the owner to offer again")
 		return
@@ -286,7 +385,7 @@ func (s *Server) accept(w http.ResponseWriter, r *http.Request, userID, role str
 		return
 	}
 	dataHash := common.HexToHash(offer.DataHash)
-	signer, sig, err := recoverSigner(dataHash, req.Signature)
+	signer, _, err := recoverSigner(dataHash, req.Signature)
 	if err != nil {
 		fail(w, http.StatusBadRequest, "INVALID_SIGNATURE", err.Error())
 		return
@@ -297,11 +396,12 @@ func (s *Server) accept(w http.ResponseWriter, r *http.Request, userID, role str
 	}
 
 	// Detached from the request: once a tx is sent it must be mirrored even if the client goes away.
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), acceptTimeout)
 	defer cancel()
 	// Claim the offer before going on-chain: a concurrent redirect or second accept then fails here, with nothing
-	// sent. A retry after a crash re-claims it; Record returns the existing tx if this one was already mined.
-	offer.Accepting = true
+	// sent. The claim holds the signature, so resumeAccepts can finish the handoff if we crash or lose the chain.
+	fresh := !offer.Accepting // a claim stored without a signature (older versions) may already have a tx out
+	offer.Accepting, offer.Claim = true, &Claim{Signature: req.Signature, At: time.Now().UTC()}
 	err = s.store.Update(ctx, &p, nil, nil)
 	if errors.Is(err, ErrConflict) {
 		fail(w, http.StatusConflict, "CONCURRENT_CHANGE", "the piece changed while accepting; reload it")
@@ -311,37 +411,83 @@ func (s *Server) accept(w http.ResponseWriter, r *http.Request, userID, role str
 		internal(w, err)
 		return
 	}
-	txHash, err := s.chain.Record(ctx, chainPieceID(p.ID), offer.Role, dataHash, sig)
+	txHash, err := s.record(ctx, p)
 	if err != nil {
 		log.Printf("chain record for %s failed: %v", p.ID, err)
-		offer.Accepting = false // let the owner redirect again
+		// Giving the offer back while a tx may still be mined would let the owner hand the piece to someone else and
+		// leave the two histories different for good.
+		if !fresh || errors.Is(err, errUnconfirmed) {
+			fail(w, http.StatusGatewayTimeout, "CHAIN_PENDING", "your signature is saved but the chain has not confirmed it yet; the handoff completes by itself, reload the piece in a few minutes")
+			return
+		}
+		offer.Accepting, offer.Claim = false, nil // nothing was sent: let the owner redirect again
 		if err := s.store.Update(ctx, &p, nil, nil); err != nil {
 			log.Printf("clearing the accept claim on %s failed: %v", p.ID, err)
 		}
 		fail(w, http.StatusBadGateway, "CHAIN_ERROR", "could not record the handoff on-chain")
 		return
 	}
-	e := Event{
-		Index: p.EventCount, Type: "handoff", Role: offer.Role, UserID: userID, ActorAddress: signer.Hex(),
-		DataHash: offer.DataHash, TxHash: txHash, Timestamp: time.Now().UTC(),
-	}
-	p.OwnerID, p.OwnerRole, p.EventCount, p.LastHash, p.Pending = userID, offer.Role, p.EventCount+1, offer.DataHash, nil
-	out := newOutgoing("piece.handoff.signed", "PieceHandoffSigned", p.ID, map[string]any{
-		"pieceId": p.ID, "index": e.Index, "fromUserId": offer.FromUserID, "toUserId": userID, "role": e.Role,
-		"actorAddress": e.ActorAddress, "dataHash": e.DataHash, "txHash": txHash, "signedAt": e.Timestamp,
-	})
-	err = s.store.Update(ctx, &p, &e, &out)
-	if errors.Is(err, ErrConflict) {
-		// Only a retried accept re-claiming the offer gets here; it finds this tx via Record and mirrors it.
-		log.Printf("handoff for %s is on-chain in %s but the piece changed meanwhile", p.ID, txHash)
-		fail(w, http.StatusConflict, "CONCURRENT_CHANGE", "the piece changed while accepting; reload it")
-		return
-	}
+	e, err := s.mirror(ctx, p, txHash)
 	if err != nil {
-		// The offer is still stored, so repeating the request finds the tx on-chain and mirrors it.
 		log.Printf("handoff for %s is on-chain in %s but not mirrored: %v", p.ID, txHash, err)
-		fail(w, http.StatusInternalServerError, "MIRROR_FAILED", "recorded on-chain in tx "+txHash+" but not saved; retry the same request")
+		fail(w, http.StatusInternalServerError, "MIRROR_FAILED", "recorded on-chain in tx "+txHash+" but not saved yet; the handoff completes by itself, reload the piece in a few minutes")
 		return
 	}
 	respond(w, http.StatusOK, e, "", "")
+}
+
+// record puts a claimed handoff on-chain and returns its tx hash.
+func (s *Server) record(ctx context.Context, p Piece) (string, error) {
+	dataHash := common.HexToHash(p.Pending.DataHash)
+	_, sig, err := recoverSigner(dataHash, p.Pending.Claim.Signature)
+	if err != nil {
+		return "", err
+	}
+	ctx, cancel := context.WithTimeout(ctx, chainTimeout)
+	defer cancel()
+	return s.chain.Record(ctx, chainPieceID(p.ID), p.Pending.Role, dataHash, sig)
+}
+
+// mirror appends a recorded handoff to the piece's history and moves the piece to its new owner.
+func (s *Server) mirror(ctx context.Context, p Piece, txHash string) (Event, error) {
+	offer := p.Pending
+	signer, _, err := recoverSigner(common.HexToHash(offer.DataHash), offer.Claim.Signature)
+	if err != nil {
+		return Event{}, err
+	}
+	e := Event{
+		Index: p.EventCount, Type: "handoff", Role: offer.Role, UserID: offer.ToUserID, ActorAddress: signer.Hex(),
+		DataHash: offer.DataHash, TxHash: txHash, Timestamp: time.Now().UTC(),
+	}
+	p.OwnerID, p.OwnerRole, p.EventCount, p.LastHash, p.Pending = offer.ToUserID, offer.Role, p.EventCount+1, offer.DataHash, nil
+	out := newOutgoing("piece.handoff.signed", "PieceHandoffSigned", p.ID, map[string]any{
+		"pieceId": p.ID, "index": e.Index, "fromUserId": offer.FromUserID, "toUserId": offer.ToUserID, "role": e.Role,
+		"actorAddress": e.ActorAddress, "dataHash": e.DataHash, "txHash": txHash, "signedAt": e.Timestamp,
+	})
+	return e, s.store.Update(ctx, &p, &e, &out)
+}
+
+// resumeAccepts finishes handoffs whose accept was cut off by a crash or an unconfirmed tx. Record finds the tx if it
+// was mined after all, so repeating it is safe.
+// shortcut: while the relayer's txs are stuck, each pass queues another tx, and all but one revert; remember the sent
+// tx in the claim if gas prices make that matter.
+func (s *Server) resumeAccepts(ctx context.Context) {
+	pieces, err := s.store.Accepting(ctx)
+	if err != nil {
+		log.Printf("listing unfinished accepts: %v", err)
+	}
+	for _, p := range pieces {
+		if time.Since(p.Pending.Claim.At) < resumeAfter {
+			continue
+		}
+		ctx, cancel := context.WithTimeout(ctx, acceptTimeout)
+		txHash, err := s.record(ctx, p)
+		if err == nil {
+			_, err = s.mirror(ctx, p, txHash)
+		}
+		cancel()
+		if err != nil {
+			log.Printf("resuming the accept of %s: %v", p.ID, err)
+		}
+	}
 }

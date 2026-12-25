@@ -83,6 +83,14 @@ func main() {
 
 	go consume(context.Background(), newHandoffReader(requireEnv("KAFKA_BROKERS")), store)
 
+	go func() {
+		for ; ; time.Sleep(24 * time.Hour) {
+			if err := store.PruneScans(context.Background()); err != nil {
+				log.Printf("pruning old scans: %v", err)
+			}
+		}
+	}()
+
 	srv := &Server{
 		store:   store,
 		ledger:  newLedgerClient(requireEnv("LEDGER_URL")),

@@ -302,6 +302,14 @@ func TestPGStore(t *testing.T) {
 		t.Fatal(err)
 	}
 	countScans(2)
+	if _, err := s.pool.Exec(ctx, `INSERT INTO scans (qr_code, owner_id, scanned_at) VALUES ('c1', 'w1', now() - interval '366 days')`); err != nil {
+		t.Fatal(err)
+	}
+	countScans(3)
+	if err := s.PruneScans(ctx); err != nil {
+		t.Fatal(err)
+	}
+	countScans(2)
 	var owner string
 	if err := s.pool.QueryRow(ctx, `SELECT DISTINCT owner_id FROM scans WHERE qr_code = 'c1'`).Scan(&owner); err != nil || owner != "w1" {
 		t.Fatalf("scan not attributed to the owner: %q %v", owner, err)

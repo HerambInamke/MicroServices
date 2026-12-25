@@ -39,20 +39,20 @@ func TestRelaySurvivesKafkaOutageInOrder(t *testing.T) {
 		t.Fatalf("accept: %d %v", code, env)
 	}
 	written, _ := f.st.Pending(context.Background(), 100)
-	if len(written) != 2 {
-		t.Fatalf("want registration and handoff in the outbox, got %d", len(written))
+	if len(written) != 3 {
+		t.Fatalf("want registration, offer and handoff in the outbox, got %d", len(written))
 	}
 
 	kafka := &fakeKafka{down: true}
 	if n, err := relayOnce(context.Background(), f.st, kafka.send); n != 0 || err != nil {
 		t.Fatalf("kafka down: sent %d, err %v", n, err)
 	}
-	if still, _ := f.st.Pending(context.Background(), 100); len(still) != 2 {
+	if still, _ := f.st.Pending(context.Background(), 100); len(still) != 3 {
 		t.Fatalf("events lost while kafka was down: %d left", len(still))
 	}
 
 	kafka.down = false
-	if n, err := relayOnce(context.Background(), f.st, kafka.send); n != 2 || err != nil {
+	if n, err := relayOnce(context.Background(), f.st, kafka.send); n != 3 || err != nil {
 		t.Fatalf("kafka up: sent %d, err %v", n, err)
 	}
 	for i, o := range kafka.sent {
@@ -60,8 +60,8 @@ func TestRelaySurvivesKafkaOutageInOrder(t *testing.T) {
 			t.Fatalf("event %d sent out of order or with a new eventId: %+v", i, o)
 		}
 	}
-	if kafka.sent[0].Topic != "piece.registered" || kafka.sent[1].Topic != "piece.handoff.signed" {
-		t.Fatalf("history order lost: %s, %s", kafka.sent[0].Topic, kafka.sent[1].Topic)
+	if kafka.sent[0].Topic != "piece.registered" || kafka.sent[1].Topic != "piece.handoff.offered" || kafka.sent[2].Topic != "piece.handoff.signed" {
+		t.Fatalf("history order lost: %s, %s, %s", kafka.sent[0].Topic, kafka.sent[1].Topic, kafka.sent[2].Topic)
 	}
 	if left, _ := f.st.Pending(context.Background(), 100); len(left) != 0 {
 		t.Fatalf("sent events still pending: %+v", left)
@@ -102,8 +102,8 @@ func TestFailedHandoffWritesNoEvent(t *testing.T) {
 	if code, _ := do(t, f.s, "POST", "/pieces/"+f.pieceID+"/handoffs/accept", "d1", "dye-house", `{"signature":"`+personalSign(t, f.dyeKey, hash)+`"}`); code != http.StatusBadGateway {
 		t.Fatalf("chain down: want 502, got %d", code)
 	}
-	if sent := f.st.published(); len(sent) != 1 || sent[0].topic != "piece.registered" {
-		t.Fatalf("only the registration may be in the outbox: %v", sent)
+	if sent := f.st.published(); len(sent) != 2 || sent[1].topic != "piece.handoff.offered" {
+		t.Fatalf("only the registration and the offer may be in the outbox: %v", sent)
 	}
 }
 

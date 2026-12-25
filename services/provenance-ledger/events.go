@@ -41,6 +41,7 @@ func newKafkaSender(brokers string) *kafkaSender {
 	return &kafkaSender{w: &kafka.Writer{
 		Addr:                   kafka.TCP(strings.Split(brokers, ",")...),
 		RequiredAcks:           kafka.RequireAll,
+		BatchTimeout:           10 * time.Millisecond, // the relay sends one at a time; the default waits 1s for a fuller batch
 		AllowAutoTopicCreation: true,
 	}}
 }
@@ -105,6 +106,10 @@ func relayOnce(ctx context.Context, store Store, send func(context.Context, Outg
 func runRelay(store Store, send func(context.Context, Outgoing) error) {
 	for {
 		n, err := relayOnce(context.Background(), store, send)
+		if sessionLost(err) {
+			// Every request fails from here on. The relay polls each second, so it is the first to notice.
+			log.Fatalf("immudb restarted, exiting to be restarted with a new session: %v", err)
+		}
 		if err != nil {
 			log.Printf("outbox relay: %v", err)
 		}
