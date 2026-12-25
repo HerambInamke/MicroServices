@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link } from 'react-router-dom';
 import { Swatch } from './Cloth';
-import { useApi } from './hooks';
+import { api } from './api';
 
 export const ROLE_LABEL: Record<string, string> = { weaver: 'Weaver', 'dye-house': 'Dye house', wholesaler: 'Wholesaler', retailer: 'Retailer', admin: 'Admin' };
 
@@ -79,10 +79,34 @@ export function Photo({ id, seed, alt }: { id?: string | null; seed: string; alt
   );
 }
 
+// One request per user however many rows show the name.
+const names = new Map<string, Promise<string>>();
+function nameOf(userId: string) {
+  let p = names.get(userId);
+  if (!p) {
+    p = api<{ businessName: string }>('GET', `/profiles/${encodeURIComponent(userId)}`).then(
+      (profile) => profile.businessName,
+      () => {
+        names.delete(userId); // no profile yet, or a failed call: ask again next time
+        return shortId(userId);
+      },
+    );
+    names.set(userId, p);
+  }
+  return p;
+}
+
 /** A user's business name, linked to their public page. Falls back to a short id when they have no profile. */
 export function BusinessName({ userId, link = true }: { userId: string; link?: boolean }) {
-  const { data } = useApi<{ businessName: string }>(`/profiles/${encodeURIComponent(userId)}`);
-  const name = data?.businessName ?? shortId(userId);
+  const [found, setFound] = useState<{ userId: string; name: string }>();
+  useEffect(() => {
+    let live = true;
+    nameOf(userId).then((name) => live && setFound({ userId, name }));
+    return () => {
+      live = false;
+    };
+  }, [userId]);
+  const name = found?.userId === userId ? found.name : shortId(userId);
   return link ? <Link to={`/sellers/${encodeURIComponent(userId)}`}>{name}</Link> : <>{name}</>;
 }
 

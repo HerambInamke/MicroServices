@@ -155,9 +155,33 @@ function expired(s: Session) {
   }
 }
 
-// Receives frames from /ws<path> until the returned function is called. The gateway closes a socket when its token
-// expires, so this reconnects with a fresh one, and calls onMessage(undefined) after a reconnect: re-read what was missed.
-export function listen(path: string, onMessage: (frame?: any) => void) {
+type OnFrame = (frame?: any) => void;
+const channels = new Map<string, { subs: Set<OnFrame>; stop: () => void }>();
+
+// Receives frames from /ws<path> until the returned function is called. Listeners of one path share one socket (the
+// services cap sockets per user). onMessage(undefined) means "re-read": the socket just opened, or poke() was called.
+export function listen(path: string, onMessage: OnFrame) {
+  let c = channels.get(path);
+  if (!c) {
+    const subs = new Set<OnFrame>();
+    c = { subs, stop: connectTo(path, (frame) => subs.forEach((f) => f(frame))) };
+    channels.set(path, c);
+  }
+  const channel = c;
+  channel.subs.add(onMessage);
+  return () => {
+    channel.subs.delete(onMessage);
+    if (channel.subs.size) return;
+    channel.stop();
+    if (channels.get(path) === channel) channels.delete(path);
+  };
+}
+
+// Tells this tab's other listeners of `path` that its data changed here.
+export const poke = (path: string) => channels.get(path)?.subs.forEach((f) => f());
+
+// The gateway closes a socket when its token expires, so this reconnects with a fresh one.
+function connectTo(path: string, onMessage: OnFrame) {
   let ws: WebSocket | undefined;
   let timer: ReturnType<typeof setTimeout>;
   let stopped = false;
@@ -172,12 +196,12 @@ export function listen(path: string, onMessage: (frame?: any) => void) {
     let opened = false;
     ws.onopen = () => {
       opened = true;
-      if (tries++) onMessage();
+      onMessage();
     };
     ws.onmessage = (e) => onMessage(JSON.parse(e.data));
     ws.onclose = () => {
       if (stopped) return;
-      tries = opened ? 1 : tries + 1;
+      tries = opened ? 0 : tries + 1;
       timer = setTimeout(connect, Math.min(30_000, 1000 * 2 ** tries));
     };
   }
