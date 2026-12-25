@@ -356,6 +356,16 @@ func TestVerifyDetectsMissingMirror(t *testing.T) {
 	}
 }
 
+func TestVerifyMissingOnChain(t *testing.T) {
+	f := newHandoffFixture(t)
+	f.handedOff(t)
+	clear(f.chain.pieces)
+	v := verifyResult(t, f)
+	if v["verified"] != false || v["mismatch"].(map[string]any)["reason"] != "the contract does not hold all of this piece's handoffs" {
+		t.Fatalf("missing chain history needs its own reason: %v", v)
+	}
+}
+
 func TestVerifyChainDown(t *testing.T) {
 	f := newHandoffFixture(t)
 	f.chain.fail = true

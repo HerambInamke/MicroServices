@@ -239,6 +239,9 @@ func firstMismatch(handoffs []Event, onChain []ChainEvent) *mismatch {
 			return &mismatch{e.Index, "role differs from the contract"}
 		}
 	}
+	if len(onChain) < len(handoffs) {
+		return &mismatch{-1, "the contract does not hold all of this piece's handoffs"} // also a reset or lagging chain
+	}
 	if len(handoffs) != len(onChain) {
 		return &mismatch{-1, "the contract and the mirror hold a different number of handoffs"}
 	}
