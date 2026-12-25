@@ -2,6 +2,7 @@
 
 import json
 import logging
+import time
 from datetime import datetime
 from decimal import Decimal
 
@@ -71,14 +72,40 @@ def backfill(store, category_of) -> int:
     return len(fixed)
 
 
+MAX_REFUSALS = 30
+
+
+def ingest(store, category_of, value: bytes, where: str, wait: float = 2.0) -> None:
+    """Stores one event. An unreadable event is skipped; while ClickHouse is down this waits instead of losing the event.
+    A row that a reachable ClickHouse keeps refusing for about a minute is skipped, so it cannot block the partition."""
+    try:
+        batch = rows(json.loads(value), category_of)
+    except Exception:  # noqa: BLE001 - whatever is wrong with it, the next event must still be read
+        log.exception("skipping unreadable event at %s", where)
+        return
+    refused = 0
+    while True:
+        try:
+            return store.insert(batch)
+        except Exception as e:  # noqa: BLE001 - the driver raises many types; ping tells an outage from a bad row
+            refused += store.ping()
+            if refused == MAX_REFUSALS:
+                log.exception("skipping event refused by clickhouse at %s", where)
+                return
+            log.warning("could not store event at %s, retrying: %s", where, e)
+            time.sleep(wait)
+
+
 def run(store, category_of, brokers: str) -> None:
     """Blocking poll loop; main.py runs it in a daemon thread."""
-    from confluent_kafka import Consumer  # imported lazily so tests don't need librdkafka
+    from confluent_kafka import Consumer, KafkaException  # imported lazily so tests don't need librdkafka
 
     consumer = Consumer({
         "bootstrap.servers": brokers, "group.id": "analytics", "auto.offset.reset": "earliest",
         # Topics are auto-created by the first producer; notice them in seconds, not the 5-minute default.
         "topic.metadata.refresh.interval.ms": 10000,
+        # Only offsets of handled events are committed (store_offsets below), so a crash replays instead of losing one.
+        "enable.auto.offset.store": False,
     })
     consumer.subscribe(TOPICS)
     while True:
@@ -88,7 +115,9 @@ def run(store, category_of, brokers: str) -> None:
         if msg.error():
             log.warning("kafka: %s", msg.error())
             continue
+        ingest(store, category_of, msg.value(), f"{msg.topic()}[{msg.partition()}]@{msg.offset()}")
         try:
-            store.insert(rows(json.loads(msg.value()), category_of))
-        except Exception:  # noqa: BLE001 - one bad event must not stop the loop
-            log.exception("skipping event at %s[%s]@%s", msg.topic(), msg.partition(), msg.offset())
+            consumer.store_offsets(msg)
+        except KafkaException as e:
+            # A long ClickHouse outage lost us the partition; the event comes again and is de-duplicated.
+            log.warning("offset not stored: %s", e)

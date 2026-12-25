@@ -8,7 +8,8 @@ const WebSocket = require('ws');
 const { createApp } = require('./app');
 const { Thread, Message, Outbox, RelayLease } = require('./models');
 const { outbox: realOutbox, redisBroadcaster, relayOnce } = require('./events');
-const { chatSockets } = require('./ws');
+const { EventEmitter } = require('node:events');
+const { chatSockets, MAX_SOCKETS_PER_USER, MAX_BUFFERED } = require('./ws');
 
 const ROLES = { w1: 'wholesaler', w2: 'wholesaler', r1: 'retailer', r2: 'retailer' };
 const users = {
@@ -36,7 +37,7 @@ async function outboxEvents() {
   });
 }
 
-let server, base, redisPub, redisSub;
+let server, live, base, redisPub, redisSub;
 
 before(async () => {
   await mongoose.connect(process.env.TEST_MONGO_URL);
@@ -45,7 +46,8 @@ before(async () => {
   redisPub = new Redis(process.env.TEST_REDIS_URL);
   redisSub = new Redis(process.env.TEST_REDIS_URL);
   server = http.createServer(createApp({ users, outbox, broadcast: redisBroadcaster(redisPub) }));
-  server.on('upgrade', chatSockets(redisSub));
+  live = chatSockets(redisSub);
+  server.on('upgrade', live);
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
   base = `127.0.0.1:${server.address().port}`;
 });
@@ -254,6 +256,47 @@ function connect(threadId, user) {
     ws.once('error', reject);
   });
 }
+
+test('unreadable requests are the client\'s error, not a 500', async () => {
+  assert.equal((await call('GET', '/chat/threads/%E0%A4%A/messages', 'r1')).status, 400);
+  const id = await thread('r1', 'w1');
+  assert.equal((await call('GET', `/chat/threads/${id}/messages?before[$ne]=x`, 'r1')).status, 400);
+  assert.equal((await call('POST', `/chat/threads/${id}/messages`, 'r1', { text: 'x'.repeat(200_000) })).status, 413);
+  await assert.rejects(connect('%E0%A4%A', 'r1'), { status: 404 });
+});
+
+test('websocket: per-user cap, frame size limit and close on shutdown', async () => {
+  const id = await thread('r2', 'w1');
+  const sockets = await Promise.all(Array.from({ length: MAX_SOCKETS_PER_USER }, () => connect(id, 'r2')));
+  await assert.rejects(connect(id, 'r2'), { status: 429 });
+  const other = await connect(id, 'w1'); // other users are unaffected
+
+  const closed = (ws) => new Promise((resolve) => ws.once('close', resolve));
+  let done = closed(sockets[0]);
+  sockets[0].send('x'.repeat(2000));
+  assert.equal(await done, 1009);
+  sockets.push(await connect(id, 'r2')); // its slot is free again
+
+  done = closed(other);
+  live.closeAll();
+  assert.equal(await done, 1001);
+});
+
+test('websocket: a client that stops reading is dropped', async () => {
+  const id = await thread('r2', 'w2');
+  const redis = Object.assign(new EventEmitter(), { subscribe: async () => {}, unsubscribe: async () => {} });
+  const own = http.createServer().on('upgrade', chatSockets(redis));
+  await new Promise((r) => own.listen(0, '127.0.0.1', r));
+  const ws = new WebSocket(`ws://127.0.0.1:${own.address().port}/ws/chat/${id}`, { headers: { 'x-user-id': 'r2' } });
+  await new Promise((r) => ws.once('open', r));
+  ws.pause();
+  const closed = new Promise((r) => ws.once('close', r));
+  // Enough to fill the kernel's socket buffers and then ours.
+  for (let i = 0; i < 40; i++) redis.emit('message', `chat:${id}`, 'x'.repeat(MAX_BUFFERED));
+  ws.resume();
+  assert.equal(await closed, 1006); // cut off, not closed politely
+  own.close();
+});
 
 test('websocket: participants get messages live, outsiders are refused', async () => {
   const id = await thread('r1', 'w2');

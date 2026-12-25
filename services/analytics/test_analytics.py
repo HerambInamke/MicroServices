@@ -1,5 +1,6 @@
 """Event mapping and API with a fake store; TEST_CLICKHOUSE_URL adds the real table and query tests."""
 
+import json
 import os
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -10,7 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app import create_app
-from ingest import TOPICS, CategoryLookup, backfill, rows
+from ingest import MAX_REFUSALS, TOPICS, CategoryLookup, backfill, ingest, rows
 
 
 def event(kind, payload, days_ago=0):
@@ -78,6 +79,39 @@ def test_trends_are_public_and_validated():
     assert client.get("/analytics/trends", params={"category": 2, "period": "365d"}).json()["data"]["weeks"][0] == {"categoryId": 2, "days": 365}
     assert client.get("/analytics/trends", params={"period": "7d"}).status_code == 400
     assert client.get("/analytics/trends", params={"category": 0}).status_code == 400
+    assert client.get("/analytics/trends", params={"category": 2**64}).status_code == 400  # does not fit a ClickHouse UInt64
+
+
+class FlakyStore:
+    """Refuses the first `failures` inserts; `up` is what ping answers meanwhile."""
+
+    def __init__(self, failures, up):
+        self.failures, self.up, self.inserted = failures, up, []
+
+    def ping(self):
+        return self.up
+
+    def insert(self, rows):
+        if self.failures:
+            self.failures -= 1
+            raise RuntimeError("insert failed")
+        self.inserted += rows
+
+
+def test_ingest_waits_out_an_outage_but_skips_poison_events():
+    good = json.dumps(paid("o1", "w1", "10"))
+    down = FlakyStore(failures=5, up=False)
+    ingest(down, lambda _: 0, good, "t[0]@1", wait=0)
+    assert [r["order_id"] for r in down.inserted] == ["o1"]  # an outage never loses the event
+
+    refusing = FlakyStore(failures=99, up=True)
+    ingest(refusing, lambda _: 0, good, "t[0]@2", wait=0)
+    assert refusing.failures == 99 - MAX_REFUSALS and refusing.inserted == []  # it moves on in the end
+
+    fine = FlakyStore(failures=0, up=True)
+    for bad in (None, b"not json", b"[]", b'{"eventId": "e"}', json.dumps(event("OrderPlaced", {"orderId": "o1"}))):
+        ingest(fine, lambda _: 0, bad, "t[0]@3", wait=0)
+    assert fine.inserted == []
 
 
 class BackfillStore:
@@ -135,6 +169,10 @@ def test_real_store_summary_and_trends():
         assert s["ordersByStatus"] == {"cancelled": 1, "paid": 1}
         assert s["topProducts"] == [{"productId": 2, "qty": 23}, {"productId": 1, "qty": 10}]
         assert store.seller_summary("w1", 90)["topProducts"][0] == {"productId": 1, "qty": 109}
+
+        empty = {"revenue": 0.0, "paidOrders": 0, "ordersByStatus": {}, "topProducts": []}
+        assert store.seller_summary("nobody", 30) == empty
+        assert store.ping()
 
         weeks = store.trends(None, 30)
         assert sum(w["qty"] for w in weeks if w["categoryId"] == 10) == 15

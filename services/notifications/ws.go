@@ -14,6 +14,7 @@ const (
 	writeWait = 10 * time.Second
 
 	maxSocketsPerUser = 5
+	maxFrameBytes     = 1024 // clients have nothing to send; gorilla's default is unlimited
 )
 
 // Auth is the gateway-verified token, not cookies, so a cross-origin page cannot ride a
@@ -41,6 +42,7 @@ func (s *Server) live(w http.ResponseWriter, r *http.Request, userID string) {
 
 	// Reading is only for control frames and noticing the client went away.
 	closed := make(chan struct{})
+	conn.SetReadLimit(maxFrameBytes)
 	conn.SetReadDeadline(time.Now().Add(pongWait))
 	conn.SetPongHandler(func(string) error { return conn.SetReadDeadline(time.Now().Add(pongWait)) })
 	go func() {

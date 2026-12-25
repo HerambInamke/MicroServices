@@ -99,6 +99,43 @@ func TestRedisPublishesOnAdd(t *testing.T) {
 	}
 }
 
+func TestOversizedFrameClosesTheSocket(t *testing.T) {
+	srv := httptest.NewServer((&Server{store: newFakeStore()}).routes())
+	defer srv.Close()
+	conn, _, err := dial(t, srv, "w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	conn.WriteMessage(websocket.TextMessage, make([]byte, maxFrameBytes+1))
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := conn.ReadMessage(); !websocket.IsCloseError(err, websocket.CloseMessageTooBig) {
+		t.Fatalf("want close 1009, got %v", err)
+	}
+}
+
+// The HTTP timeouts must not cut a live stream: hijacked connections drop them.
+func TestStreamOutlivesServerTimeouts(t *testing.T) {
+	st := newFakeStore()
+	h := newHTTPServer("", (&Server{store: st}).routes())
+	h.ReadTimeout, h.WriteTimeout = 100*time.Millisecond, 100*time.Millisecond
+	srv := httptest.NewUnstartedServer(nil)
+	srv.Config = h
+	srv.Start()
+	defer srv.Close()
+	conn, _, err := dial(t, srv, "w1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	time.Sleep(300 * time.Millisecond)
+	st.Add(context.Background(), Notification{ID: "n1", UserID: "w1", RefID: "o1"}, "e1")
+	conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if _, _, err := conn.ReadMessage(); err != nil {
+		t.Fatalf("stream was cut by the server timeouts: %v", err)
+	}
+}
+
 func TestOpenSocketsArePerUserCapped(t *testing.T) {
 	srv := httptest.NewServer((&Server{store: newFakeStore()}).routes())
 	defer srv.Close()

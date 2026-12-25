@@ -36,6 +36,9 @@ class ClickHouseStore:
     def ensure(self) -> None:
         self.client.command(SCHEMA.format(table=self.table))
 
+    def ping(self) -> bool:
+        return self.client.ping()
+
     def insert(self, rows: list[dict]) -> None:
         if rows:
             self.client.insert(self.table, [[r[c] for c in COLUMNS] for r in rows], column_names=COLUMNS)

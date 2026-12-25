@@ -15,7 +15,8 @@ Turns Kafka events into seller dashboards and public price trends. Events are st
 
 ## Events
 
-Consumes order, payment, product and piece events (group `analytics`).
+Consumes order, payment, product and piece events (group `analytics`). While ClickHouse is down the consumer waits and
+retries, so no event is lost. An unreadable event, or one that a running ClickHouse refuses for a minute, is logged and skipped.
 
 ## Configuration
 

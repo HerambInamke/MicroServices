@@ -6,6 +6,10 @@ Conversations between one wholesaler and one retailer, with text messages and st
 Sending is always REST. The WebSocket only receives: every saved message, and every offer status change, is
 published to `chat:{threadId}` and fanned out to the thread's open sockets.
 
+A user can have 10 sockets open (429 beyond that). A socket is closed when the client sends more than 1 KB, stops
+answering pings or stops reading, when its token expires (by the gateway), and with code 1001 when the service restarts.
+Clients should reconnect with a fresh token and re-read the thread, since nothing is replayed.
+
 ## Endpoints
 
 | Method & path | Who |

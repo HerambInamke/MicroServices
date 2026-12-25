@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 )
 
@@ -44,6 +47,12 @@ func retry(what string, fn func() error) {
 	log.Fatalf("%s unavailable: %v", what, err)
 }
 
+// newHTTPServer bounds how long a slow or idle client can hold a connection. Upgraded WebSockets are exempt:
+// net/http clears its deadlines when a connection is hijacked.
+func newHTTPServer(addr string, h http.Handler) *http.Server {
+	return &http.Server{Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 2 * time.Minute}
+}
+
 func main() {
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -57,12 +66,32 @@ func main() {
 		return err
 	})
 
-	go consume(context.Background(), newEventReader(requireEnv("KAFKA_BROKERS")), store)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
+	defer stop()
 
-	srv := &Server{store: store}
+	reader := newEventReader(requireEnv("KAFKA_BROKERS"))
+	consumed := make(chan struct{})
+	go func() {
+		defer close(consumed)
+		consume(ctx, reader, store)
+	}()
 
-	log.Printf("Notifications Service starting on port %s", port)
-	if err := http.ListenAndServe(":"+port, srv.routes()); err != nil {
-		log.Fatalf("Server failed to start: %v", err)
+	srv := newHTTPServer(":"+port, (&Server{store: store}).routes())
+	go func() {
+		log.Printf("Notifications Service starting on port %s", port)
+		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("Server failed to start: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Print("shutting down")
+	// Docker kills the container 10s after SIGTERM. Open WebSockets are not waited for; they close with the process.
+	deadline, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(deadline); err != nil {
+		log.Printf("shutdown: %v", err)
 	}
+	<-consumed
+	reader.Close() // leaves the consumer group, so another replica takes over at once
 }
