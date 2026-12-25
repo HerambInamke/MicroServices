@@ -1,4 +1,5 @@
 import logging
+import threading
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -19,6 +20,12 @@ log = logging.getLogger("counterfeit-detection")
 DEFAULT_MATCH_THRESHOLD = 0.9
 
 MAX_PHOTO_BYTES = 10 << 20  # same cap as Media/Upload
+MAX_BODY_BYTES = MAX_PHOTO_BYTES + (1 << 20)  # room for the multipart envelope
+
+# A decoded photo takes hundreds of MB and CLIP uses every core, so only a few run at once. The wait must end before the
+# gateway's 30 s timeout.
+MAX_EMBEDDINGS = 2
+EMBED_WAIT_SECONDS = 15
 
 
 class ApiError(Exception):
@@ -57,10 +64,35 @@ class RegisterDesign(BaseModel):
     mediaId: UUID
 
 
-def create_app(store, embedder, catalog, media, publisher, threshold: float = DEFAULT_MATCH_THRESHOLD) -> FastAPI:
+class BodyLimit:
+    """Stops reading a request at MAX_BODY_BYTES, before the upload is spooled to disk. Counts bytes because a chunked
+    body has no Content-Length."""
+
+    def __init__(self, app):
+        self.app = app
+
+    async def __call__(self, scope, receive, send):
+        read = 0
+
+        async def limited():
+            nonlocal read
+            message = await receive()
+            read += len(message.get("body", b""))
+            if read > MAX_BODY_BYTES:
+                raise StarletteHTTPException(413, "photo must be at most 10 MiB")
+            return message
+
+        await self.app(scope, limited, send)
+
+
+def create_app(
+    store, embedder, catalog, media, publisher, threshold: float = DEFAULT_MATCH_THRESHOLD, embed_wait: float = EMBED_WAIT_SECONDS
+) -> FastAPI:
     """publisher.publish(topic, event_type, key, payload) keeps Search's design entries in step. Registered and
     deleted share the design.changed topic, keyed by design id, so Kafka keeps them in order."""
     app = FastAPI(title="counterfeit-detection")
+    app.add_middleware(BodyLimit)
+    embedding_slots = threading.BoundedSemaphore(MAX_EMBEDDINGS)
 
     @app.exception_handler(ApiError)
     async def _api_error(_: Request, e: ApiError):
@@ -77,7 +109,8 @@ def create_app(store, embedder, catalog, media, publisher, threshold: float = DE
 
     @app.exception_handler(StarletteHTTPException)
     async def _http(_: Request, e: StarletteHTTPException):
-        return error(e.status_code, "NOT_FOUND" if e.status_code == 404 else "HTTP_ERROR", str(e.detail))
+        code = {404: "NOT_FOUND", 413: "FILE_TOO_LARGE"}.get(e.status_code, "HTTP_ERROR")
+        return error(e.status_code, code, str(e.detail))
 
     @app.exception_handler(Exception)
     async def _unexpected(_: Request, e: Exception):
@@ -85,13 +118,19 @@ def create_app(store, embedder, catalog, media, publisher, threshold: float = DE
         return error(500, "INTERNAL", "something went wrong")
 
     def embed(data: bytes) -> list[float]:
+        if not embedding_slots.acquire(timeout=embed_wait):
+            raise ApiError(503, "BUSY", "too many photos are being checked, try again in a moment")
         try:
             return embedder.embed(data)
-        except (OSError, Image.DecompressionBombError) as e:  # PIL's "cannot identify image" is an OSError
+        # PIL's "cannot identify image" is an OSError; a damaged PNG chunk is a SyntaxError, an oversized one a ValueError.
+        except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as e:
             raise ApiError(422, "INVALID_IMAGE", "the image could not be decoded") from e
+        finally:
+            embedding_slots.release()
 
+    # async: runs outside the thread pool, so it answers while photo checks fill the pool.
     @app.get("/health")
-    def health_check():
+    async def health_check():
         return {"status": "ok", "service": "counterfeit-detection"}
 
     @app.post("/designs")

@@ -14,6 +14,11 @@ wholesaler cannot register a design that matches one already registered.
 | `GET /designs`, `GET /designs/:id` | public |
 | `DELETE /designs/:id` | the design's wholesaler or an admin |
 
+Uploads are cut off at 10 MiB while they are read, and photos above 80 megapixels are refused. Two photos are processed at
+once; a request that waits 15 seconds for its turn gets 503 `BUSY`.
+
+Deleting a product does not delete its designs: the pattern stays protected until its owner or an admin deletes it.
+
 ## Events
 
 Publishes `DesignRegistered` `{designId, productId, productName, wholesalerId}` and `DesignDeleted` `{designId}`, both

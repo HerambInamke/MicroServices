@@ -9,6 +9,7 @@ from PIL import Image
 MODEL, PRETRAINED = "ViT-B-32", "laion2b_s34b_b79k"
 
 # Refuse decompression bombs: a 10 MiB upload can still claim billions of pixels.
+# Pillow warns above this and refuses above twice it, so photos up to 80 megapixels pass.
 Image.MAX_IMAGE_PIXELS = 40_000_000
 
 

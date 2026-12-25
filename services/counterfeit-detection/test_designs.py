@@ -2,8 +2,10 @@
 
 import math
 import os
+import threading
 import uuid
 from datetime import datetime, timezone
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -37,6 +39,10 @@ def unit(v):
 class FakeEmbedder:
     def embed(self, data: bytes) -> list[float]:
         tag = data[len(PNG):].decode(errors="replace")
+        if tag == "bad-chunk":
+            raise SyntaxError("broken PNG file")
+        if tag == "big-chunk":
+            raise ValueError("Decompressed Data Too Large")
         if tag not in VECTORS:
             raise OSError("cannot identify image file")
         return unit(VECTORS[tag])
@@ -251,7 +257,55 @@ def test_match_refusals(ctx):
     assert match(client, R1, b"%PDF-1.4 ...").json()["error"]["code"] == "UNSUPPORTED_TYPE"
     assert match(client, R1, PNG + b"\0" * (10 << 20)).status_code == 413
     assert match(client, R1, img("red"), limit="11").status_code == 400
-    assert match(client, R1, img("garbage")).status_code == 422
+    for undecodable in ("garbage", "bad-chunk", "big-chunk"):
+        assert match(client, R1, img(undecodable)).json()["error"]["code"] == "INVALID_IMAGE"
+
+
+def test_oversized_body_is_cut_off_while_it_is_read(ctx):
+    def chunks():  # a generator is sent without Content-Length
+        yield b'--b\r\nContent-Disposition: form-data; name="file"; filename="x.png"\r\n\r\n'
+        for _ in range(20):
+            yield b"\0" * (1 << 20)
+
+    res = ctx[0].post("/designs/match", content=chunks(), headers=R1 | {"Content-Type": "multipart/form-data; boundary=b"})
+    assert (res.status_code, res.json()["error"]["code"]) == (413, "FILE_TOO_LARGE")
+
+
+def test_photo_checks_are_limited():
+    started, release = threading.Semaphore(0), threading.Event()
+
+    class SlowEmbedder:
+        def embed(self, data):
+            started.release()
+            release.wait(10)
+            return unit(VECTORS["red"])
+
+    with TestClient(create_app(FakeStore(), SlowEmbedder(), None, None, None, THRESHOLD, embed_wait=0.05)) as client:
+        codes = []
+        running = [threading.Thread(target=lambda: codes.append(match(client, R1, img("red")).status_code)) for _ in range(2)]
+        for t in running:
+            t.start()
+        assert all(started.acquire(timeout=5) for _ in running)
+        res = match(client, R1, img("red"))
+        assert (res.status_code, res.json()["error"]["code"]) == (503, "BUSY")
+        assert client.get("/health").status_code == 200
+        release.set()
+        for t in running:
+            t.join()
+        assert codes == [200, 200]
+        assert match(client, R1, img("red")).status_code == 200  # the slots were given back
+
+
+def test_page_past_the_end_does_not_walk_the_registry():
+    WeaviateStore = pytest.importorskip("store").WeaviateStore
+
+    def walked():
+        raise AssertionError("walked every design")
+
+    col = SimpleNamespace(
+        iterator=walked, aggregate=SimpleNamespace(over_all=lambda total_count: SimpleNamespace(total_count=3)))
+    client = SimpleNamespace(collections=SimpleNamespace(get=lambda name: col))
+    assert WeaviateStore(client).list_page(10**30, 100) == ([], 3)
 
 
 @pytest.mark.skipif(not os.getenv("TEST_WEAVIATE_URL"), reason="TEST_WEAVIATE_URL not set")
