@@ -26,34 +26,52 @@ type eventPayload struct {
 	ThreadID     string `json:"threadId"`
 	RecipientID  string `json:"recipientId"`
 	Kind         string `json:"kind"`
+	CancelledBy  string `json:"cancelledBy"` // retailer, wholesaler or system; only on cancellations
 }
 
-// notificationFor maps an event to its recipient and text; ok is false for unknown topics.
-func notificationFor(topic string, p eventPayload) (n Notification, ok bool) {
+// notificationsFor maps an event to one notification per recipient; none for unknown topics.
+func notificationsFor(topic string, p eventPayload) []Notification {
 	switch topic {
 	case "order.placed":
-		return Notification{UserID: p.WholesalerID, Title: "New order", Body: "Order " + p.OrderID + " placed for " + p.Total + " " + p.Currency, RefType: "order", RefID: p.OrderID}, true
+		return []Notification{{UserID: p.WholesalerID, Title: "New order", Body: "Order " + p.OrderID + " placed for " + p.Total + " " + p.Currency, RefType: "order", RefID: p.OrderID}}
 	case "order.status.changed":
-		return Notification{UserID: p.RetailerID, Title: "Order " + p.Status, Body: "Order " + p.OrderID + " is now " + p.Status, RefType: "order", RefID: p.OrderID}, true
+		n := Notification{UserID: p.RetailerID, Title: "Order " + p.Status, Body: "Order " + p.OrderID + " is now " + p.Status, RefType: "order", RefID: p.OrderID}
+		if p.Status != "cancelled" {
+			return []Notification{n}
+		}
+		// Whoever cancelled already knows; the other side has to hear about it.
+		switch p.CancelledBy {
+		case "retailer":
+			n.UserID, n.Body = p.WholesalerID, "Order "+p.OrderID+" was cancelled by the buyer"
+		case "system":
+			n.Body = "Order " + p.OrderID + " was cancelled automatically"
+			seller := n
+			seller.UserID = p.WholesalerID
+			return []Notification{n, seller}
+		}
+		return []Notification{n}
 	case "payment.completed":
-		return Notification{UserID: p.WholesalerID, Title: "Payment received", Body: "Order " + p.OrderID + " was paid: " + p.Total + " " + p.Currency, RefType: "order", RefID: p.OrderID}, true
+		n := Notification{UserID: p.WholesalerID, Title: "Payment received", Body: "Order " + p.OrderID + " was paid: " + p.Total + " " + p.Currency, RefType: "order", RefID: p.OrderID}
+		buyer := n
+		buyer.UserID, buyer.Title = p.RetailerID, "Payment successful"
+		return []Notification{n, buyer}
 	case "piece.handoff.offered":
-		return Notification{UserID: p.ToUserID, Title: "Handoff offered", Body: "Piece " + p.PieceID + " was offered to you; accept it to become the owner", RefType: "piece", RefID: p.PieceID}, true
+		return []Notification{{UserID: p.ToUserID, Title: "Handoff offered", Body: "Piece " + p.PieceID + " was offered to you; accept it to become the owner", RefType: "piece", RefID: p.PieceID}}
 	case "piece.handoff.signed":
-		return Notification{UserID: p.FromUserID, Title: "Handoff accepted", Body: "Piece " + p.PieceID + " was accepted by the next owner", RefType: "piece", RefID: p.PieceID}, true
+		return []Notification{{UserID: p.FromUserID, Title: "Handoff accepted", Body: "Piece " + p.PieceID + " was accepted by the next owner", RefType: "piece", RefID: p.PieceID}}
 	case "chat.message.sent":
 		title := "New message"
 		if p.Kind == "offer" {
 			title = "New offer"
 		}
-		return Notification{UserID: p.RecipientID, Title: title, Body: title + " in your conversation", RefType: "thread", RefID: p.ThreadID}, true
+		return []Notification{{UserID: p.RecipientID, Title: title, Body: title + " in your conversation", RefType: "thread", RefID: p.ThreadID}}
 	case "chat.offer.updated":
-		return Notification{UserID: p.RecipientID, Title: "Offer " + p.Status, Body: "Your offer was " + p.Status, RefType: "thread", RefID: p.ThreadID}, true
+		return []Notification{{UserID: p.RecipientID, Title: "Offer " + p.Status, Body: "Your offer was " + p.Status, RefType: "thread", RefID: p.ThreadID}}
 	}
-	return Notification{}, false
+	return nil
 }
 
-// handleEvent stores the notification for one envelope. Malformed messages are logged
+// handleEvent stores the notifications for one envelope. Malformed messages are logged
 // and skipped (nil) so they cannot block the partition.
 func handleEvent(ctx context.Context, store Store, topic string, value []byte) error {
 	var env struct {
@@ -65,18 +83,22 @@ func handleEvent(ctx context.Context, store Store, topic string, value []byte) e
 		log.Printf("skipping malformed %s message: %.200s", topic, value)
 		return nil
 	}
-	n, ok := notificationFor(topic, env.Payload)
-	if !ok || n.UserID == "" || n.RefID == "" {
-		log.Printf("skipping %s message without a recipient: %.200s", topic, value)
-		return nil
+	created := env.Timestamp
+	if created == "" {
+		created = time.Now().UTC().Format(time.RFC3339)
 	}
-	n.ID, n.Type = newID(), topic
-	n.CreatedAt = env.Timestamp
-	if n.CreatedAt == "" {
-		n.CreatedAt = time.Now().UTC().Format(time.RFC3339)
+	for _, n := range notificationsFor(topic, env.Payload) {
+		if n.UserID == "" || n.RefID == "" {
+			log.Printf("skipping %s message without a recipient: %.200s", topic, value)
+			continue
+		}
+		n.ID, n.Type, n.CreatedAt = newID(), topic, created
+		// Deduplicated per recipient, so a retry after a partial failure reaches the ones that were missed.
+		if _, err := store.Add(ctx, n, env.EventID+":"+n.UserID); err != nil {
+			return err
+		}
 	}
-	_, err := store.Add(ctx, n, env.EventID)
-	return err
+	return nil
 }
 
 // eventReader is the part of *kafka.Reader that consume uses.

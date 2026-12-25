@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -92,13 +93,12 @@ func TestEventGoesToTheRightUser(t *testing.T) {
 	}{
 		{"order.placed", order, "w1", "order", "o1"},
 		{"order.status.changed", order, "r1", "order", "o1"},
-		{"payment.completed", order, "w1", "order", "o1"},
 		{"piece.handoff.offered", map[string]any{"pieceId": "p1", "fromUserId": "weaver", "toUserId": "w1"}, "w1", "piece", "p1"},
 		{"piece.handoff.signed", map[string]any{"pieceId": "p1", "fromUserId": "weaver", "toUserId": "w1"}, "weaver", "piece", "p1"},
 		{"chat.message.sent", map[string]any{"threadId": "t1", "senderId": "r1", "recipientId": "w1", "kind": "offer"}, "w1", "thread", "t1"},
 		{"chat.offer.updated", map[string]any{"threadId": "t1", "responderId": "w1", "recipientId": "r1", "status": "accepted"}, "r1", "thread", "t1"},
 	}
-	if len(cases) != len(topics) {
+	if len(cases)+1 != len(topics) { // payment.completed has its own test
 		t.Fatalf("%d topics are consumed but %d are tested", len(topics), len(cases))
 	}
 	for _, c := range cases {
@@ -108,6 +108,38 @@ func TestEventGoesToTheRightUser(t *testing.T) {
 		}
 		if len(s.items) != 1 || s.items[0].UserID != c.user || s.items[0].RefType != c.refType || s.items[0].RefID != c.ref || s.items[0].Type != c.topic {
 			t.Fatalf("%s: got %+v, want one notification for %s about %s %s", c.topic, s.items, c.user, c.refType, c.ref)
+		}
+	}
+}
+
+func TestCancellationsAndPaymentsReachTheRightSides(t *testing.T) {
+	cases := []struct {
+		topic, status, by string
+		users             []string
+	}{
+		{"order.status.changed", "cancelled", "retailer", []string{"w1"}},
+		{"order.status.changed", "cancelled", "wholesaler", []string{"r1"}},
+		{"order.status.changed", "cancelled", "", []string{"r1"}}, // events from before cancelledBy existed
+		{"order.status.changed", "cancelled", "system", []string{"r1", "w1"}},
+		{"payment.completed", "paid", "", []string{"w1", "r1"}},
+	}
+	for _, c := range cases {
+		s := newFakeStore()
+		v := envelope("e1", map[string]any{"orderId": "o1", "retailerId": "r1", "wholesalerId": "w1", "status": c.status, "cancelledBy": c.by})
+		for i := 0; i < 2; i++ { // the second delivery must not add anything
+			if err := handleEvent(context.Background(), s, c.topic, v); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var got []string
+		for _, n := range s.items {
+			got = append(got, n.UserID)
+			if n.RefType != "order" || n.RefID != "o1" {
+				t.Fatalf("%+v: cannot link %+v", c, n)
+			}
+		}
+		if !slices.Equal(got, c.users) {
+			t.Fatalf("%+v: notified %v", c, got)
 		}
 	}
 }
