@@ -79,7 +79,7 @@ function NoAnswer({ again }: { again: () => void }) {
 function Record({ pieceId, history: { piece, events }, check, failed, again }: Resolved & { check?: Check; failed: boolean; again: () => void }) {
   const { result, indexes } = check ? judge(events, check) : { result: undefined, indexes: [] };
   const handoffs = events.filter((e) => e.type === 'handoff');
-  const bands = events.map((e) => ({ role: e.role, seed: e.dataHash ?? `${pieceId}:${e.index}`, broken: result === 'changed' && indexes.includes(e.index) }));
+  const bands = events.map((e) => ({ role: e.role, seed: e.dataHash ?? pieceId, broken: result === 'changed' && indexes.includes(e.index) }));
   if (result === 'missing') bands.push({ role: 'missing', seed: pieceId, broken: true });
   const changed = events.find((e) => result === 'changed' && e.index === indexes[0]);
 
