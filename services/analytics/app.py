@@ -70,7 +70,7 @@ def create_app(store, category_of) -> FastAPI:
         return ok(store.seller_summary(wholesaler_id, DAYS[period]) | {"wholesalerId": wholesaler_id, "period": period})
 
     @app.get("/analytics/trends")
-    def trends(category: int | None = Query(None, ge=1), period: Literal["30d", "90d", "365d"] = "90d"):
+    def trends(category: int | None = Query(None, ge=1, le=2**63 - 1), period: Literal["30d", "90d", "365d"] = "90d"):
         return ok({"period": period, "weeks": store.trends(category, DAYS[period])})
 
     # Admin-triggered rather than on a timer: catalog outages are rare and visible, and a deleted product's lines would be re-asked forever.
