@@ -29,6 +29,7 @@ type MetaStore interface {
 	Create(ctx context.Context, f MediaFile) (MediaFile, error)
 	Get(ctx context.Context, id string) (MediaFile, error)
 	Delete(ctx context.Context, id string) error
+	UsedBytes(ctx context.Context, ownerID string) (int64, error)
 }
 
 // ObjectStore keeps file bytes (MinIO).
@@ -84,6 +85,12 @@ func (s *pgStore) Delete(ctx context.Context, id string) error {
 	return err
 }
 
+func (s *pgStore) UsedBytes(ctx context.Context, ownerID string) (int64, error) {
+	var n int64
+	err := s.pool.QueryRow(ctx, `SELECT COALESCE(SUM(size_bytes), 0)::bigint FROM media_files WHERE owner_id = $1`, ownerID).Scan(&n)
+	return n, err
+}
+
 type minioStore struct {
 	client *minio.Client
 	bucket string
@@ -95,7 +102,16 @@ func (m *minioStore) Put(ctx context.Context, key string, r io.Reader, size int6
 }
 
 func (m *minioStore) Open(ctx context.Context, key string) (io.ReadCloser, error) {
-	return m.client.GetObject(ctx, m.bucket, key, minio.GetObjectOptions{})
+	obj, err := m.client.GetObject(ctx, m.bucket, key, minio.GetObjectOptions{})
+	if err != nil {
+		return nil, err
+	}
+	// GetObject is lazy: without this a missing file or an outage only shows after a 200 was sent.
+	if _, err := obj.Stat(); err != nil {
+		obj.Close()
+		return nil, err
+	}
+	return obj, nil
 }
 
 func (m *minioStore) Remove(ctx context.Context, key string) error {

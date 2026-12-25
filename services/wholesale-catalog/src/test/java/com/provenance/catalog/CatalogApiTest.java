@@ -12,6 +12,8 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.stream.Collectors;
+import java.util.stream.IntStream;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -21,6 +23,7 @@ import org.springframework.http.MediaType;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.request.MockHttpServletRequestBuilder;
+import org.springframework.transaction.PlatformTransactionManager;
 
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -32,6 +35,7 @@ class CatalogApiTest {
     @Autowired CategoryRepository categories;
     @Autowired JdbcTemplate jdbc;
     @Autowired OutboxRelay relay;
+    @Autowired PlatformTransactionManager txManager;
 
     long categoryId;
 
@@ -137,11 +141,61 @@ class CatalogApiTest {
                 .andExpect(jsonPath("$.meta.hasMore").value(false));
         mvc.perform(get("/products").param("limit", "500"))
                 .andExpect(status().isBadRequest());
+        mvc.perform(get("/products").param("page", "2147483647"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error.code").value("INVALID_PAGING"));
         mvc.perform(get("/products").param("page", "abc"))
                 .andExpect(status().isBadRequest());
         mvc.perform(get("/products/987654"))
                 .andExpect(status().isNotFound())
                 .andExpect(jsonPath("$.error.code").value("PRODUCT_NOT_FOUND"));
+    }
+
+    static String ids(int n) {
+        return IntStream.range(0, n).mapToObj(i -> "\"0b0e7a1c-0000-4000-8000-00000000000" + i + "\"").collect(Collectors.joining(",", "[", "]"));
+    }
+
+    @Test
+    void productImagesKeepTheirOrder() throws Exception {
+        long plain = createProduct("w1", 1, "100");
+        mvc.perform(get("/products/" + plain)).andExpect(jsonPath("$.data.imageIds.length()").value(0));
+
+        String fields = "\"name\":\"X\",\"categoryId\":" + categoryId + ",\"moq\":1,\"basePrice\":1";
+        String res = mvc.perform(as(body(post("/products"), "{" + fields + ",\"imageIds\":" + ids(8) + "}"), "w1", "wholesaler"))
+                .andExpect(status().isCreated())
+                .andReturn().getResponse().getContentAsString();
+        assertThat(json.readTree(res).at("/data/imageIds").toString()).isEqualTo(ids(8));
+        long id = json.readTree(res).at("/data/id").asLong();
+
+        // The first image is the cover, so a reorder must stick. Tiers and images together must not multiply each other.
+        String swapped = "[\"0b0e7a1c-0000-4000-8000-000000000001\",\"0b0e7a1c-0000-4000-8000-000000000000\"]";
+        mvc.perform(as(body(patch("/products/" + id), "{\"imageIds\":" + swapped + "}"), "w1", "wholesaler")).andExpect(status().isOk());
+        mvc.perform(as(body(post("/products/" + id + "/price-tiers"),
+                "{\"tiers\":[{\"minQty\":5,\"unitPrice\":0.9},{\"minQty\":9,\"unitPrice\":0.8}]}"), "w1", "wholesaler")).andExpect(status().isOk());
+        mvc.perform(as(body(patch("/products/" + id), "{\"name\":\"Y\"}"), "w1", "wholesaler")).andExpect(status().isOk());
+        JsonNode got = json.readTree(mvc.perform(get("/products/" + id)).andReturn().getResponse().getContentAsString()).get("data");
+        assertThat(got.get("imageIds").toString()).isEqualTo(swapped);
+        assertThat(got.get("priceTiers")).hasSize(2);
+        mvc.perform(get("/products")).andExpect(jsonPath("$.data[1].imageIds.length()").value(2));
+
+        mvc.perform(as(body(patch("/products/" + id), "{\"imageIds\":[]}"), "w1", "wholesaler"))
+                .andExpect(jsonPath("$.data.imageIds.length()").value(0));
+
+        assertThat(outbox()).extracting(r -> ((JsonNode) r[2]).at("/payload/imageIds").toString())
+                .containsExactly("[]", ids(8), swapped, swapped, "[]");
+
+        for (String bad : new String[] {ids(9), "[\"../../health\"]", "[null]", "[\"\"]"}) {
+            mvc.perform(as(body(post("/products"), "{" + fields + ",\"imageIds\":" + bad + "}"), "w1", "wholesaler"))
+                    .andExpect(status().isBadRequest())
+                    .andExpect(jsonPath("$.error.code").value("VALIDATION_ERROR"));
+            mvc.perform(as(body(patch("/products/" + id), "{\"imageIds\":" + bad + "}"), "w1", "wholesaler"))
+                    .andExpect(status().isBadRequest());
+        }
+    }
+
+    @Test
+    void startsWhileKafkaDoesNotResolve() {
+        new OutboxRelay(jdbc, txManager, "no-such-host.invalid:9092").tick(); // logs and tries again on the next tick
     }
 
     @Test

@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"net/url"
 	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/minio/minio-go/v7"
@@ -78,7 +81,28 @@ func main() {
 	srv := &Server{meta: meta, objects: objects}
 
 	log.Printf("Media/Upload Service starting on port %s", port)
-	if err := http.ListenAndServe(":"+port, srv.routes()); err != nil {
-		log.Fatalf("Server failed to start: %v", err)
+	// Read and write limits leave room for 10 MiB on a slow phone connection.
+	server := &http.Server{
+		Addr:              ":" + port,
+		Handler:           srv.routes(),
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       5 * time.Minute,
+		WriteTimeout:      5 * time.Minute,
+		IdleTimeout:       2 * time.Minute,
+	}
+	go func() {
+		if err := server.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("Server failed to start: %v", err)
+		}
+	}()
+
+	// Finish running requests, inside the 10 seconds docker allows before it kills the container.
+	stop, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer cancel()
+	<-stop.Done()
+	ctx, cancelShutdown := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancelShutdown()
+	if err := server.Shutdown(ctx); err != nil {
+		log.Printf("shutdown: %v", err)
 	}
 }

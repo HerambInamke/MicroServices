@@ -57,8 +57,10 @@ class WeaviateStore:
 
     def list_page(self, page: int, limit: int) -> tuple[list[dict], int]:
         # Cursor API: uuid order, no 10k offset cap; page N walks the objects before it in batches.
-        objs = islice(self._col.iterator(), (page - 1) * limit, page * limit)
         total = self._col.aggregate.over_all(total_count=True).total_count
+        if (page - 1) * limit >= total:  # do not walk every design to answer a page past the end
+            return [], total
+        objs = islice(self._col.iterator(), (page - 1) * limit, page * limit)
         return [_view(o.uuid, o.properties) for o in objs], total
 
     def nearest(self, vector: list[float], limit: int, exclude_wholesaler: str | None = None) -> list[tuple[dict, float]]:

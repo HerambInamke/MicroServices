@@ -64,4 +64,15 @@ func TestMigrationsAdoptExistingDB(t *testing.T) {
 	if fmt.Sprint(versions) != "[0001_media_files.sql]" {
 		t.Fatalf("recorded versions: %v", versions)
 	}
+
+	if _, err := pool.Exec(ctx, `ALTER TABLE media_files ADD COLUMN size_bytes bigint;
+		INSERT INTO media_files (owner_id, size_bytes) VALUES ('u1', 3), ('u1', 4), ('u2', 5)`); err != nil {
+		t.Fatal(err)
+	}
+	store := &pgStore{pool: pool}
+	for owner, want := range map[string]int64{"u1": 7, "nobody": 0} {
+		if got, err := store.UsedBytes(ctx, owner); err != nil || got != want {
+			t.Fatalf("UsedBytes(%s) = %d, %v; want %d", owner, got, err, want)
+		}
+	}
 }

@@ -8,11 +8,16 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 
 	"github.com/gorilla/mux"
 )
 
 const maxUploadBytes = 10 << 20 // 10 MiB
+
+// shortcut: one cap for every account, checked before the upload, so parallel uploads can pass it slightly.
+// Make it configurable when a seller needs more.
+const maxUserBytes = 5 << 30 // 5 GiB
 
 // Allowed types are sniffed from the file bytes, never trusted from the client.
 var allowedTypes = map[string]struct{ ext, kind string }{
@@ -125,6 +130,16 @@ func (s *Server) upload(w http.ResponseWriter, r *http.Request, userID string) {
 		return
 	}
 
+	used, err := s.meta.UsedBytes(r.Context(), userID)
+	if err != nil {
+		internal(w, err)
+		return
+	}
+	if used+header.Size > maxUserBytes {
+		fail(w, http.StatusForbidden, "STORAGE_FULL", "you have used your 5 GiB of storage, delete some files first")
+		return
+	}
+
 	key := userID + "/" + randomKey() + kind.ext
 	if err := s.objects.Put(r.Context(), key, file, header.Size, contentType); err != nil {
 		internal(w, err)
@@ -174,7 +189,8 @@ func (s *Server) content(w http.ResponseWriter, r *http.Request) {
 	defer obj.Close()
 	w.Header().Set("Content-Type", f.ContentType)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	w.Header().Set("Cache-Control", "public, max-age=86400")
+	w.Header().Set("Content-Length", strconv.FormatInt(f.SizeBytes, 10))
+	w.Header().Set("Cache-Control", "public, max-age=31536000, immutable") // an id's bytes never change
 	if _, err := io.Copy(w, obj); err != nil {
 		log.Printf("streaming %s: %v", f.ID, err)
 	}

@@ -3,7 +3,8 @@
 Go · port **8085** · Postgres `media_db` (metadata) + MinIO (the files).
 
 Image upload and serving for products, profiles and designs. The content type is checked from the file's
-bytes, not from the client's header.
+bytes, not from the client's header: JPEG, PNG, WebP or PDF, at most 10 MiB. An account can store 5 GiB in total (then
+403 `STORAGE_FULL`). A file never changes under its id, so `content` is served with a one-year immutable cache.
 
 ## Endpoints
 

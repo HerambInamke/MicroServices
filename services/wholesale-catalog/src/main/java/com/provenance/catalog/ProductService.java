@@ -16,7 +16,8 @@ import org.springframework.transaction.annotation.Transactional;
 @Service
 public class ProductService {
 
-    public record ProductFields(String name, String description, Long categoryId, Integer moq, BigDecimal basePrice) {}
+    public record ProductFields(String name, String description, Long categoryId, Integer moq, BigDecimal basePrice,
+            List<String> imageIds) {}
 
     public record Quote(Long productId, String wholesalerId, int qty, BigDecimal unitPrice, BigDecimal total) {}
 
@@ -127,6 +128,9 @@ public class ProductService {
         }
         if (f.basePrice() != null) {
             p.setBasePrice(f.basePrice());
+        }
+        if (f.imageIds() != null) {
+            p.setImageIds(f.imageIds());
         }
     }
 }

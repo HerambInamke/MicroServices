@@ -42,6 +42,16 @@ func (f *fakeMeta) Delete(_ context.Context, id string) error {
 	return nil
 }
 
+func (f *fakeMeta) UsedBytes(_ context.Context, ownerID string) (int64, error) {
+	var n int64
+	for _, m := range f.files {
+		if m.OwnerID == ownerID {
+			n += m.SizeBytes
+		}
+	}
+	return n, nil
+}
+
 type fakeObjects struct{ data map[string][]byte }
 
 func (f *fakeObjects) Put(_ context.Context, key string, r io.Reader, _ int64, _ string) error {
@@ -51,7 +61,11 @@ func (f *fakeObjects) Put(_ context.Context, key string, r io.Reader, _ int64, _
 }
 
 func (f *fakeObjects) Open(_ context.Context, key string) (io.ReadCloser, error) {
-	return io.NopCloser(bytes.NewReader(f.data[key])), nil
+	b, ok := f.data[key]
+	if !ok {
+		return nil, errors.New("no such object")
+	}
+	return io.NopCloser(bytes.NewReader(b)), nil
 }
 
 func (f *fakeObjects) Remove(_ context.Context, key string) error {
@@ -129,6 +143,10 @@ func TestUploadAndFetch(t *testing.T) {
 	if rec.Code != 200 || !bytes.Equal(rec.Body.Bytes(), pngBytes) || rec.Header().Get("Content-Type") != "image/png" {
 		t.Fatalf("content: %d %q", rec.Code, rec.Header().Get("Content-Type"))
 	}
+	if h := rec.Header(); h.Get("X-Content-Type-Options") != "nosniff" || h.Get("Content-Length") != strconv.Itoa(len(pngBytes)) ||
+		h.Get("Cache-Control") != "public, max-age=31536000, immutable" {
+		t.Fatalf("content headers: %v", h)
+	}
 	if code, _ := serve(t, s, httptest.NewRequest("GET", "/media/nope", nil)); code != 404 {
 		t.Fatalf("missing: %d", code)
 	}
@@ -142,6 +160,12 @@ func TestUploadRejects(t *testing.T) {
 	}
 	if code, out := upload(t, s, "u1", []byte("<html><script>alert(1)</script></html>")); code != 415 || errCode(out) != "UNSUPPORTED_TYPE" {
 		t.Fatalf("html: %d %v", code, out)
+	}
+	if code, _ := upload(t, s, "u1", []byte(`<?xml version="1.0"?><svg xmlns="http://www.w3.org/2000/svg"/>`)); code != 415 {
+		t.Fatalf("svg: %d", code)
+	}
+	if code, _ := upload(t, s, "u1", []byte(`<svg xmlns="http://www.w3.org/2000/svg"/>`)); code != 415 {
+		t.Fatalf("svg without prolog: %d", code)
 	}
 	if code, _ := upload(t, s, "u1", []byte{}); code != 400 {
 		t.Fatalf("empty: %d", code)
@@ -160,6 +184,32 @@ func TestUploadRejects(t *testing.T) {
 	}
 	if len(objects.data) != 0 {
 		t.Fatalf("rejected uploads must not be stored: %d objects", len(objects.data))
+	}
+}
+
+func TestMissingObjectIsAnUncachedError(t *testing.T) {
+	s, _, objects := newServer()
+	upload(t, s, "u1", pngBytes)
+	objects.data = map[string][]byte{}
+
+	rec := httptest.NewRecorder()
+	s.routes().ServeHTTP(rec, httptest.NewRequest("GET", "/media/m1/content", nil))
+	if rec.Code != 500 || rec.Header().Get("Cache-Control") != "" {
+		t.Fatalf("missing object: %d %v", rec.Code, rec.Header())
+	}
+}
+
+func TestStorageQuotaIsPerUser(t *testing.T) {
+	s, meta, objects := newServer()
+	meta.files["old"] = MediaFile{ID: "old", OwnerID: "u1", SizeBytes: maxUserBytes}
+	if code, out := upload(t, s, "u1", pngBytes); code != 403 || errCode(out) != "STORAGE_FULL" {
+		t.Fatalf("over quota: %d %v", code, out)
+	}
+	if len(objects.data) != 0 {
+		t.Fatal("file stored over quota")
+	}
+	if code, _ := upload(t, s, "u2", pngBytes); code != 201 {
+		t.Fatalf("another user: %d", code)
 	}
 }
 

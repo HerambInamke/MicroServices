@@ -50,6 +50,7 @@ public class EventPublisher {
         m.put("categoryId", p.getCategoryId());
         m.put("basePrice", p.getBasePrice());
         m.put("moq", p.getMoq());
+        m.put("imageIds", p.getImageIds());
         return m;
     }
 }
