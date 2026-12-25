@@ -4,6 +4,7 @@ const { Review, OrderOutcome, reviewView, publicReviewView } = require('./models
 const { trustScore } = require('./score');
 
 const MAX_TEXT = 2000;
+const MAX_PAGE = 1_000_000; // MongoDB refuses a skip beyond 64 bits
 
 const ok = (res, status, data, meta = {}) => res.status(status).json({ data, error: null, meta });
 const fail = (res, status, code, message) => res.status(status).json({ data: null, error: { code, message }, meta: {} });
@@ -28,7 +29,7 @@ const wrap = (fn) => (req, res, next) => fn(req, res, next).catch(next);
 function parsePaging(query) {
   const page = query.page === undefined ? 1 : Number(query.page);
   const limit = query.limit === undefined ? 20 : Number(query.limit);
-  if (!Number.isInteger(page) || page < 1 || !Number.isInteger(limit) || limit < 1 || limit > 100) return null;
+  if (!Number.isInteger(page) || page < 1 || page > MAX_PAGE || !Number.isInteger(limit) || limit < 1 || limit > 100) return null;
   return { page, limit };
 }
 
@@ -77,7 +78,7 @@ function createApp({ orders }) {
     const { wholesalerId } = req.query;
     if (typeof wholesalerId !== 'string' || !wholesalerId) throw new ApiError(400, 'VALIDATION_ERROR', 'wholesalerId is required');
     const paging = parsePaging(req.query);
-    if (!paging) throw new ApiError(400, 'INVALID_PAGING', 'page must be >= 1 and limit between 1 and 100');
+    if (!paging) throw new ApiError(400, 'INVALID_PAGING', 'page must be 1 to 1000000 and limit between 1 and 100');
     const [items, total] = await Promise.all([
       Review.find({ wholesalerId }).sort({ createdAt: -1, _id: -1 }).skip((paging.page - 1) * paging.limit).limit(paging.limit),
       Review.countDocuments({ wholesalerId }),
@@ -113,6 +114,8 @@ function createApp({ orders }) {
     if (err instanceof mongoose.Error.ValidationError || err instanceof mongoose.Error.CastError) {
       return fail(res, 400, 'VALIDATION_ERROR', 'request has an invalid value');
     }
+    // Express and its body parser mark what the client got wrong: too large, bad encoding, undecodable path.
+    if (err.status >= 400 && err.status < 500) return fail(res, err.status, 'BAD_REQUEST', 'request could not be read');
     console.error(err);
     fail(res, 500, 'INTERNAL', 'something went wrong');
   });

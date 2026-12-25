@@ -12,6 +12,7 @@ const { trustScore } = require('./score');
 const ORDERS = {
   o1: { id: 'o1', retailerId: 'r1', wholesalerId: 'w1', status: 'delivered' },
   o2: { id: 'o2', retailerId: 'r1', wholesalerId: 'w1', status: 'shipped' },
+  o4: { id: 'o4', retailerId: 'r4', wholesalerId: 'w4', status: 'delivered' },
   o3: { id: 'o3', retailerId: 'r2', wholesalerId: 'w1', status: 'delivered' },
 };
 const orders = {
@@ -94,7 +95,30 @@ test('submit: only the retailer of a delivered order, once', async () => {
   assert.equal((await call('GET', '/reviews')).status, 400);
 });
 
-const event = (orderId, status, wholesalerId = 'w9') => JSON.stringify({ eventId: 'e', payload: { orderId, wholesalerId, status } });
+test('two simultaneous reviews of one order: one is stored', async () => {
+  const both = await Promise.all([5, 1].map((rating) => call('POST', '/reviews', 'r4', { orderId: 'o4', rating })));
+  assert.deepEqual(both.map((r) => r.status).sort(), [201, 409]);
+  assert.equal(await Review.countDocuments({ orderId: 'o4' }), 1);
+});
+
+test('unreadable requests are the client\'s error, not a 500', async () => {
+  assert.equal((await call('GET', '/reviews?wholesalerId=w1&page=1e300')).status, 400);
+  assert.equal((await call('GET', '/reviews?wholesalerId[$ne]=w1')).status, 400);
+  assert.equal((await call('GET', '/trust-score/%E0%A4%A')).status, 400);
+  assert.equal((await call('POST', '/reviews', 'r1', { orderId: 'o1', rating: 5, text: 'x'.repeat(200_000) })).status, 413);
+});
+
+const event = (orderId, status, wholesalerId = 'w9', cancelledBy) => JSON.stringify({ eventId: 'e', payload: { orderId, wholesalerId, status, cancelledBy } });
+
+test('only the seller\'s own cancellations count against them', async () => {
+  await handleStatusChanged(event('x1', 'cancelled', 'w8', 'retailer'));
+  await handleStatusChanged(event('x2', 'cancelled', 'w8', 'system'));
+  let r = await call('GET', '/trust-score/w8');
+  assert.deepEqual([r.body.data.cancelled, r.body.data.score], [0, 50]);
+  await handleStatusChanged(event('x3', 'cancelled', 'w8', 'wholesaler'));
+  r = await call('GET', '/trust-score/w8');
+  assert.equal(r.body.data.cancelled, 1);
+});
 
 test('trust score moves with reviews and fulfilment; redelivery counts once', async () => {
   let r = await call('GET', '/trust-score/w9');

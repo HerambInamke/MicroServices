@@ -23,7 +23,8 @@ score  = round(100 · (0.7 · (rating − 1)/4 + 0.3 · fulfil))
 ```
 
 With no data the score is 50, and a single 5-star review gives 56, not 100. Delivered and cancelled counts come
-from consuming `order.status.changed` (group `reviews`), upserted by order, so redelivery is harmless.
+from consuming `order.status.changed` (group `reviews`), upserted by order, so redelivery is harmless. A cancellation
+counts only when `cancelledBy` is `wholesaler` (or missing, as in older events), not when the buyer or the system cancelled.
 
 ## Configuration
 

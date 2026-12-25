@@ -1,6 +1,7 @@
 const mongoose = require('mongoose');
 const { createApp } = require('./app');
 const { startConsumer } = require('./consumer');
+const { Review, OrderOutcome } = require('./models');
 
 const PORT = process.env.PORT || 8094;
 
@@ -29,8 +30,9 @@ const orders = {
 };
 
 // The API keeps serving reviews while Kafka is unreachable; the consumer retries in the background.
+let consumer;
 function consume() {
-  startConsumer(KAFKA_BROKERS).catch((err) => {
+  startConsumer(KAFKA_BROKERS).then((c) => (consumer = c), (err) => {
     console.error('order consumer failed, retrying in 5s:', err.message);
     setTimeout(consume, 5000);
   });
@@ -38,11 +40,21 @@ function consume() {
 
 mongoose
   .connect(MONGO_URL)
+  // The unique indexes are what keep one review and one outcome per order, so they have to exist before the first request.
+  .then(() => Promise.all([Review.init(), OrderOutcome.init()]))
   .then(() => {
-    createApp({ orders }).listen(PORT, () => console.log(`Reviews Service listening on port ${PORT}`));
+    const server = createApp({ orders }).listen(PORT, () => console.log(`Reviews Service listening on port ${PORT}`));
     consume();
+    process.once('SIGTERM', () => {
+      setTimeout(() => process.exit(1), 8000).unref(); // Docker kills the container after 10s anyway
+      server.close(async () => {
+        await consumer?.disconnect().catch(() => {});
+        await mongoose.disconnect();
+        process.exit(0);
+      });
+    });
   })
   .catch((err) => {
-    console.error('could not connect to MongoDB:', err.message);
+    console.error('could not start on MongoDB:', err.message);
     process.exit(1);
   });

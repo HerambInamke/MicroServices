@@ -3,6 +3,7 @@ const Redis = require('ioredis');
 const { createApp } = require('./app');
 const { outbox, kafkaSender, startRelay, redisBroadcaster } = require('./events');
 const { chatSockets } = require('./ws');
+const { Thread, Message, Outbox, RelayLease } = require('./models');
 
 const PORT = process.env.PORT || 8093;
 
@@ -35,13 +36,22 @@ const users = {
 
 mongoose
   .connect(MONGO_URL)
+  // The unique index is what keeps one thread per pair, so it has to exist before the first request.
+  .then(() => Promise.all([Thread, Message, Outbox, RelayLease].map((m) => m.init())))
   .then(() => {
     startRelay(kafkaSender(KAFKA_BROKERS));
     const app = createApp({ users, outbox, broadcast: redisBroadcaster(new Redis(REDIS_URL)) });
     const server = app.listen(PORT, () => console.log(`Chat Service listening on port ${PORT}`));
-    server.on('upgrade', chatSockets(new Redis(REDIS_URL)));
+    const sockets = chatSockets(new Redis(REDIS_URL));
+    server.on('upgrade', sockets);
+    // The relay may stop anywhere: an event is deleted only after Kafka took it.
+    process.once('SIGTERM', () => {
+      setTimeout(() => process.exit(1), 8000).unref(); // Docker kills the container after 10s anyway
+      server.close(() => mongoose.disconnect().then(() => process.exit(0)));
+      sockets.closeAll();
+    });
   })
   .catch((err) => {
-    console.error('could not connect to MongoDB:', err.message);
+    console.error('could not start on MongoDB:', err.message);
     process.exit(1);
   });

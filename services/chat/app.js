@@ -218,6 +218,8 @@ function createApp({ users, outbox, broadcast }) {
     if (err instanceof mongoose.Error.ValidationError || err instanceof mongoose.Error.CastError) {
       return fail(res, 400, 'VALIDATION_ERROR', 'request has an invalid value');
     }
+    // Express and its body parser mark what the client got wrong: too large, bad encoding, undecodable path.
+    if (err.status >= 400 && err.status < 500) return fail(res, err.status, 'BAD_REQUEST', 'request could not be read');
     console.error(err);
     fail(res, 500, 'INTERNAL', 'something went wrong');
   });
