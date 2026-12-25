@@ -14,7 +14,7 @@ export type Mine = { owned: PieceData[]; incoming: PieceData[] };
 
 export const pieceName = (p: PieceData) => {
   const line = p.description?.trim().split('\n')[0] || 'Handwoven piece';
-  return line.length > 70 ? `${line.slice(0, 67).trimEnd()}…` : line;
+  return line.length > 70 ? `${line.slice(0, 68).replace(/\s+\S*$/, '')}…` : line;
 };
 
 /** Search box with a list to pick from. `path` turns the text into a GET. */

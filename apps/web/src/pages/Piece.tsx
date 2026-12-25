@@ -77,7 +77,7 @@ function OfferForm({ piece, write, onDone }: { piece: PieceData; write: Write; o
   return (
     <Picker<{ id: string; name?: string }>
       label="Who are you sending it to?"
-      hint={`Search by business name, or paste the ID they sent you. It can go to a ${later.map(role).join(' or ')}.`}
+      hint={`Search by business name, or paste the ID they sent you. It can go to a ${new Intl.ListFormat('en', { type: 'disjunction' }).format(later.map(role))}.`}
       path={(q) => (UUID.test(q) ? `/profiles/${q.toLowerCase()}` : `/profiles?limit=50&q=${encodeURIComponent(q)}`)}
       items={(found: Profile | Profile[]) =>
         [found].flat().filter((p) => later.includes(p.businessType) && p.userId !== piece.currentOwnerId).slice(0, 8).map((p) => ({
@@ -125,7 +125,7 @@ const Label = ({ tag, piece }: { tag: Tag; piece: PieceData }) => (
   <>
     <img src={`data:image/png;base64,${tag.pngBase64}`} alt="QR code that opens this piece's record" />
     <b>{pieceName(piece)}</b>
-    <span>Scan to see who made it and who has held it. Code:</span>
+    <span>Scan to see who made it and who has held it</span>
     <code>{tag.code}</code>
   </>
 );
