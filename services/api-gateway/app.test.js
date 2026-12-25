@@ -133,7 +133,7 @@ test('public GET is open but writes need a token', async () => {
 });
 
 test('internal endpoints are not routed, even with a token', async () => {
-  for (const path of ['/api/v1/inventory/reserve', '/api/v1/inventory/release', '/api/v1/inventory/reserve/']) {
+  for (const path of ['/api/v1/inventory/reserve', '/api/v1/inventory/release', '/api/v1/inventory/settle', '/api/v1/inventory/reserve/']) {
     const r = await fetch(`${base}${path}`, { method: 'POST', headers: { authorization: `Bearer ${access}` } });
     assert.equal(r.status, 404, path);
   }

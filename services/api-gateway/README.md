@@ -17,7 +17,7 @@ path. It also rate-limits per IP (login and signup much tighter), caps request b
 - `PUBLIC` lists the routes that work without a token. Every other route needs `Authorization: Bearer <accessToken>`.
   A public route called with an invalid or expired token still answers 401 `INVALID_TOKEN`, so a client knows to refresh
   (or drop) it instead of silently browsing as a guest.
-- `INTERNAL` (`/inventory/reserve|release`, `/chat/offers/…`, `/users/:id`) is never routed. `/users/:id/role` (admin) is.
+- `INTERNAL` (`/inventory/reserve|release|settle`, `/chat/offers/…`, `/users/:id`) is never routed. `/users/:id/role` (admin) is.
 - Paths that change when normalised (`..`, `%2e%2e`, backslashes) or that percent-encode plain letters or digits get 404,
   so they cannot slip past either list. So do absolute request URLs.
 - On SIGTERM it stops accepting connections and lets requests finish, for up to 8 seconds.

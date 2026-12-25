@@ -33,7 +33,7 @@ const WS_ROUTES = [
 
 // Service-to-service endpoints that must never be reachable from outside. Case-insensitive because Express services are.
 const INTERNAL = [
-  /^\/inventory\/(reserve|release)\/?$/i,
+  /^\/inventory\/(reserve|release|settle)\/?$/i,
   /^\/chat\/offers(\/|$)/i,
   /^\/users\/[^/]+\/?$/i, // role and wallet lookup for chat and the ledger; /users/:id/role stays routed
 ];
