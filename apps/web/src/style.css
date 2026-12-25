@@ -137,6 +137,7 @@ dialog::backdrop { background: #06434acc; }
   .top nav { order: 3; flex-basis: 100%; overflow-x: auto; margin-inline: -0.5rem; }
   .top nav a { white-space: nowrap; }
   .account-menu, .top-row > .button { margin-left: auto; }
+  .account-menu summary { max-width: 11rem; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation: none !important; transition: none !important; }
