@@ -5,8 +5,8 @@ Snapshot: 2026-12-25. Phases 1-6 are built. The web app now covers every role an
 ## Waiting on the owner
 
 - **Razorpay keys** (test, then live, with "automatic capture" and a webhook). Until they are set, an order stops at
-  `confirmed`, and paid, shipped, delivered, reviewed has only run in unit tests. With test keys, extend Phase 5 of
-  `scripts/smoke.mjs` to pay, ship, deliver and review.
+  `confirmed`. Paid, shipped, delivered, reviewed has run on the full stack with signed test webhooks, but never with
+  Razorpay itself. With test keys, extend Phase 5 of `scripts/smoke.mjs` to pay, ship, deliver and review.
 - **Saree photos for the design check:** about 10 designs, 2-3 photos each, in `<dir>/<design>/<photo>.jpg`. The 0.9
   threshold in `services/counterfeit-detection/app.py` is a placeholder. Run `test_threshold_separates_real_photos`
   (see `docs/CONTRIBUTING.md`), then set it between the two groups.
