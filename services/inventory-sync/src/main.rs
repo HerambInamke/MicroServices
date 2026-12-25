@@ -18,7 +18,9 @@ async fn connect(url: &str) -> ConnectionManager {
         std::process::exit(1);
     });
     for attempt in 1..=30 {
-        match ConnectionManager::new(client.clone()).await {
+        // The library's reconnect defaults, plus timeouts below the 5 s order-payment waits for us.
+        let timeout = Duration::from_secs(3);
+        match ConnectionManager::new_with_backoff_and_timeouts(client.clone(), 2, 100, 6, timeout, timeout).await {
             Ok(conn) => return conn,
             Err(e) => eprintln!("waiting for redis ({attempt}): {e}"),
         }

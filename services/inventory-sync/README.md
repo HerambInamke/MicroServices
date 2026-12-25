@@ -3,7 +3,8 @@
 Rust (axum) · port **8090** · Redis db 0.
 
 Stock per product and warehouse. Order reservations are atomic Lua scripts: an order either reserves every
-line or nothing, so stock can never be oversold.
+line or nothing, so stock can never be oversold. An order's reservation ends in one of two ways: `release` puts the
+stock back (cancelled, or never saved) and `settle` only forgets it (paid). Repeating either is harmless.
 
 ## Endpoints
 
@@ -11,7 +12,7 @@ line or nothing, so stock can never be oversold.
 |---|---|
 | `GET /inventory/:productId` → `{total, warehouses}` | public |
 | `PATCH /inventory/:productId` `{warehouseId, delta}` | the product's wholesaler (checked against the catalog) |
-| `POST /inventory/reserve`, `POST /inventory/release` `{orderId, items}` | **internal**, order-payment only; the gateway never routes these, and requests carrying `X-User-*` identity get 403 |
+| `POST /inventory/reserve` `{orderId, items}`, `POST /inventory/release` and `POST /inventory/settle` `{orderId}` | **internal**, order-payment only; not public, and requests carrying `X-User-*` identity get 403 |
 
 ## Configuration
 

@@ -84,6 +84,7 @@ async fn adjust_refusals() {
     assert_eq!(call(&app, "PATCH", &format!("/inventory/{}", fresh()), W1, body.clone()).await.0, StatusCode::NOT_FOUND);
     assert_eq!(call(&app, "PATCH", "/inventory/abc", W1, body.clone()).await.0, StatusCode::NOT_FOUND);
     assert_eq!(stock(&app, p, "surat", 0).await.0, StatusCode::BAD_REQUEST);
+    assert_eq!(stock(&app, p, "surat", i64::MIN).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(stock(&app, p, "../x", 1).await.0, StatusCode::BAD_REQUEST);
     assert_eq!(call(&app, "PATCH", &uri, W1, Some(json!({"delta": 1}))).await.0, StatusCode::BAD_REQUEST);
 }
@@ -126,6 +127,21 @@ async fn reserve_is_all_or_nothing_across_warehouses_and_idempotent() {
 }
 
 #[tokio::test]
+async fn settle_forgets_the_reservation_and_keeps_the_stock_sold() {
+    let p = fresh();
+    let Some(app) = app(&[(p, "w1")]).await else { return };
+    stock(&app, p, "surat", 10).await;
+    let order = format!("s{p}");
+    // The same product on two lines counts both.
+    assert_eq!(reserve(&app, &order, json!([{"productId": p, "qty": 4}, {"productId": p, "qty": 3}])).await.0, StatusCode::OK);
+    let (status, body) = call(&app, "POST", "/inventory/settle", None, Some(json!({"orderId": order}))).await;
+    assert_eq!((status, &body["data"]["released"]), (StatusCode::OK, &json!(true)));
+    let (_, body) = call(&app, "POST", "/inventory/release", None, Some(json!({"orderId": order}))).await;
+    assert_eq!(body["data"]["released"], json!(false)); // nothing left to put back
+    assert_eq!(call(&app, "GET", &format!("/inventory/{p}"), None, None).await.1["data"]["total"], 3);
+}
+
+#[tokio::test]
 async fn concurrent_reserves_never_oversell() {
     let p = fresh();
     let Some(app) = app(&[(p, "w1")]).await else { return };
@@ -161,4 +177,5 @@ async fn reserve_and_release_refuse_gateway_identity() {
     let order = json!({"orderId": "o-ext", "items": [{"productId": 1, "qty": 1}]});
     assert_eq!(call(&app, "POST", "/inventory/reserve", W1, Some(order)).await.0, StatusCode::FORBIDDEN);
     assert_eq!(call(&app, "POST", "/inventory/release", W1, Some(json!({"orderId": "o-ext"}))).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(call(&app, "POST", "/inventory/settle", W1, Some(json!({"orderId": "o-ext"}))).await.0, StatusCode::FORBIDDEN);
 }

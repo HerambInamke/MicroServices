@@ -105,6 +105,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         // Internal: called by Order/Payment on the compose network; the gateway does not route these.
         .route("/inventory/reserve", post(reserve))
         .route("/inventory/release", post(release))
+        .route("/inventory/settle", post(settle))
         .route("/inventory/:product_id", get(get_stock).patch(adjust))
         .with_state(state)
 }
@@ -165,7 +166,7 @@ async fn adjust(
     if !valid_warehouse {
         return Err(err(StatusCode::BAD_REQUEST, "VALIDATION_ERROR", "warehouseId must be 1-64 letters, digits, - or _"));
     }
-    if req.delta == 0 || req.delta.abs() > MAX_QTY {
+    if req.delta == 0 || req.delta.unsigned_abs() > MAX_QTY as u64 {
         return Err(err(StatusCode::BAD_REQUEST, "VALIDATION_ERROR", format!("delta must be non-zero and at most {MAX_QTY} either way")));
     }
     if state.catalog.owner(id).await? != user {
@@ -241,11 +242,21 @@ struct Release {
 }
 
 async fn release(State(state): Shared, headers: HeaderMap, body: Result<Json<Release>, JsonRejection>) -> Result<Response, ApiError> {
+    close(state, headers, body, true).await
+}
+
+/// The order is paid, so it can no longer be cancelled: forget its reservation and leave the stock taken.
+async fn settle(State(state): Shared, headers: HeaderMap, body: Result<Json<Release>, JsonRejection>) -> Result<Response, ApiError> {
+    close(state, headers, body, false).await
+}
+
+async fn close(state: Arc<AppState>, headers: HeaderMap, body: Result<Json<Release>, JsonRejection>, restock: bool) -> Result<Response, ApiError> {
     internal_only(&headers)?;
     let Json(req) = body?;
     valid_order_id(&req.order_id)?;
     let result: String = script(&RELEASE, include_str!("release.lua"))
         .arg(&req.order_id)
+        .arg(restock as u8)
         .invoke_async(&mut state.redis.clone())
         .await?;
     Ok(ok(json!({"orderId": req.order_id, "released": result == "released"})))
