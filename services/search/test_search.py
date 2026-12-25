@@ -156,6 +156,21 @@ def test_existing_index_gains_the_mapping_and_old_documents_return_no_images():
     assert [h.get("imageIds") for h in hits] == [[], ["m1"], None]
 
 
+def test_bulk_skips_refused_documents_but_reports_an_overloaded_cluster(monkeypatch):
+    status = 400
+
+    def streaming_bulk(client, actions, **kw):  # what helpers.bulk consumes
+        yield True, {"index": {"_id": "product:1", "status": 201}}
+        yield False, {"index": {"_id": "product:2", "status": status, "error": {"type": "x"}}}
+
+    monkeypatch.setattr("elasticsearch.helpers.actions.streaming_bulk", streaming_bulk)
+    index = SearchIndex(FakeES())
+    index.bulk([product_doc(PRODUCTS[0])])
+    status = 429
+    with pytest.raises(RuntimeError):
+        index.bulk([product_doc(PRODUCTS[0])])
+
+
 def api_error(status):
     return ApiError("boom", ApiResponseMeta(status, "1.1", HttpHeaders(), 0.0, NodeConfig("http", "es", 9200)), {})
 

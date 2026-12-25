@@ -60,6 +60,9 @@ class SearchIndex:
         _, errors = helpers.bulk(self.es, actions, refresh="wait_for", raise_on_error=False)
         for e in errors:
             log.error("not indexed: %s", e)
+        # An overloaded or failing cluster is not the document's fault: the reindex must not report success.
+        if any(item["status"] == 429 or item["status"] >= 500 for e in errors for item in e.values()):
+            raise RuntimeError("elasticsearch could not take every document, run the reindex again")
 
     def search(self, q: str, doc_type: str | None, page: int, limit: int) -> tuple[list[dict], int]:
         query = {"bool": {"must": {"multi_match": {"query": q, "fields": ["name^3", "description"], "fuzziness": "AUTO"}}}}
