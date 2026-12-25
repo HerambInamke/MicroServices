@@ -76,12 +76,21 @@ class InventoryClient:
         if res.status_code != 200:
             raise InventoryError(502, "INVENTORY_UNAVAILABLE", "inventory returned an unexpected response")
 
-    def release(self, order_id: str) -> None:
-        """Best effort: the caller's own change is already decided, so failures are only logged."""
+    def release(self, order_id: str) -> bool:
+        """Puts the reserved stock back. False when inventory did not confirm; sweeps.py then retries."""
+        return self._close("/inventory/release", order_id)
+
+    def settle(self, order_id: str) -> bool:
+        """Drops the reservation of a sold order without putting stock back."""
+        return self._close("/inventory/settle", order_id)
+
+    def _close(self, path: str, order_id: str) -> bool:
         try:
-            self._http.post("/inventory/release", json={"orderId": order_id}).raise_for_status()
+            self._http.post(path, json={"orderId": order_id}).raise_for_status()
+            return True
         except httpx.HTTPError:
-            log.exception("could not release stock for order %s; it stays reserved", order_id)
+            log.exception("%s failed for order %s; will retry", path, order_id)
+            return False
 
 
 class ChatError(Exception):

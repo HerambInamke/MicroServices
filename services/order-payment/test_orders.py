@@ -4,9 +4,12 @@ import hashlib
 import hmac
 import json
 import os
+import time
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
+import httpx
 import psycopg
 import pytest
 from alembic.autogenerate import compare_metadata
@@ -16,10 +19,12 @@ from sqlalchemy import create_engine, select, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.orm import sessionmaker
 
+import app as app_module
 from app import create_app, init_db
-from clients import CatalogError, ChatError, InventoryError, Offer, PaymentProviderError, Quote
-from models import Base, OutboxEvent
+from clients import CatalogError, ChatError, InventoryClient, InventoryError, Offer, PaymentProviderError, Quote
+from models import Base, Order, OutboxEvent, StockRelease
 from outbox import RELAY_LOCK, relay_once
+from sweeps import cancel_unpaid, release_due
 
 WEBHOOK_SECRET = "whsec_test"
 
@@ -58,9 +63,16 @@ class FakeInventory:
         self.reservations[order_id] = lines
 
     def release(self, order_id):
+        if self.down:
+            return False
         for pid, qty in self.reservations.pop(order_id, []):
             if pid in self.stock:
                 self.stock[pid] += qty
+        return True
+
+    def settle(self, order_id):
+        self.reservations.pop(order_id, None)
+        return True
 
 
 class FakeChat:
@@ -322,10 +334,16 @@ def sign(body: bytes) -> str:
     return hmac.new(WEBHOOK_SECRET.encode(), body, hashlib.sha256).hexdigest()
 
 
-def webhook(client, rzp_order_id, amount, event="payment.captured", signature=None):
+def confirmed_order(client):
+    order_id = place(client).json()["data"]["id"]
+    assert client.patch(f"/orders/{order_id}/status", json={"status": "confirmed"}, headers=WHOLESALER).status_code == 200
+    return order_id
+
+
+def webhook(client, rzp_order_id, amount, event="payment.captured", signature=None, payment_id="pay_123", currency="INR"):
     body = json.dumps({
         "event": event,
-        "payload": {"payment": {"entity": {"id": "pay_123", "order_id": rzp_order_id, "amount": amount}}},
+        "payload": {"payment": {"entity": {"id": payment_id, "order_id": rzp_order_id, "amount": amount, "currency": currency}}},
     }).encode()
     return client.post("/payments/webhook", content=body, headers={"x-razorpay-signature": signature or sign(body), "content-type": "application/json"})
 
@@ -333,44 +351,268 @@ def webhook(client, rzp_order_id, amount, event="payment.captured", signature=No
 def test_payment_flow(ctx):
     c, pub, rzp = ctx["client"], ctx["outbox"], ctx["razorpay"]
     order_id = place(c).json()["data"]["id"]
+    res = c.post(f"/orders/{order_id}/payment", headers=RETAILER)
+    assert (res.status_code, code(res)) == (409, "ORDER_NOT_PAYABLE")  # not until the wholesaler confirms
+    assert c.patch(f"/orders/{order_id}/status", json={"status": "confirmed"}, headers=WHOLESALER).status_code == 200
 
     assert c.post(f"/orders/{order_id}/payment", headers=as_user("r2", "retailer")).status_code == 403
     res = c.post(f"/orders/{order_id}/payment", headers=RETAILER)
     assert res.status_code == 200, res.text
     pay = res.json()["data"]
-    assert pay == {"orderId": order_id, "razorpayOrderId": "order_rzp_1", "amount": 114997, "currency": "INR", "keyId": "rzp_test_key"}
+    assert pay == {"razorpayOrderId": "order_rzp_1", "amount": 114997, "currency": "INR", "keyId": "rzp_test_key"}
     # A second click reuses the open Razorpay order.
     assert c.post(f"/orders/{order_id}/payment", headers=RETAILER).json()["data"]["razorpayOrderId"] == "order_rzp_1"
     assert rzp.created == 1
 
     assert webhook(c, "order_rzp_1", 114997, signature="bad").status_code == 400
-    assert webhook(c, "order_rzp_1", 1).json()["data"]["result"] == "ignored"  # amount mismatch
-    assert c.get(f"/orders/{order_id}", headers=RETAILER).json()["data"]["status"] == "placed"
+    assert webhook(c, "order_rzp_1", 114997, signature="caf\u00e9".encode("latin-1")).status_code == 400
+    view = c.get(f"/orders/{order_id}", headers=RETAILER).json()["data"]
+    assert (view["status"], view["paymentStatus"]) == ("confirmed", "created")
 
     res = webhook(c, "order_rzp_1", 114997)
     assert res.status_code == 200 and res.json()["data"]["result"] == "captured"
-    assert c.get(f"/orders/{order_id}", headers=RETAILER).json()["data"]["status"] == "paid"
+    view = c.get(f"/orders/{order_id}", headers=RETAILER).json()["data"]
+    assert (view["status"], view["paymentStatus"]) == ("paid", "captured")
     assert pub.topics().count("payment.completed") == 1
+    completed = pub.events[-1][1]["payload"]
+    assert completed["status"] == "paid" and completed["total"] == "1149.97" and completed["amountPaise"] == 114997
 
     # Razorpay retries webhooks: a replay must not double-process.
     assert webhook(c, "order_rzp_1", 114997).json()["data"]["result"] == "duplicate"
+    assert webhook(c, "order_rzp_1", 114997, event="order.paid").json()["data"]["result"] == "duplicate"
+    assert webhook(c, "order_rzp_1", 114997, event="payment.failed").json()["data"]["result"] == "duplicate"  # late, out of order
     assert pub.topics().count("payment.completed") == 1
 
     res = c.post(f"/orders/{order_id}/payment", headers=RETAILER)
     assert res.status_code == 409 and code(res) == "ORDER_NOT_PAYABLE"
-    assert c.patch(f"/orders/{order_id}/status", json={"status": "shipped"}, headers=WHOLESALER).status_code == 200
+    assert c.patch(f"/orders/{order_id}/status", json={"status": "cancelled"}, headers=RETAILER).status_code == 409
+    for status in ("shipped", "delivered"):
+        res = c.patch(f"/orders/{order_id}/status", json={"status": status}, headers=WHOLESALER)
+        assert res.status_code == 200 and res.json()["data"]["status"] == status
+    # What reviews relies on: the buyer reads the delivered order, with its own id and the wholesaler's.
+    view = c.get(f"/orders/{order_id}", headers=RETAILER).json()["data"]
+    assert (view["status"], view["retailerId"], view["wholesalerId"]) == ("delivered", "r1", "w1")
 
 
-def test_failed_payment_allows_retry(ctx):
+def test_failed_payment_retries_on_the_same_razorpay_order(ctx):
     c, rzp = ctx["client"], ctx["razorpay"]
-    order_id = place(c).json()["data"]["id"]
+    order_id = confirmed_order(c)
     c.post(f"/orders/{order_id}/payment", headers=RETAILER)
     assert webhook(c, "order_rzp_1", 114997, event="payment.failed").json()["data"]["result"] == "failed"
-    assert c.post(f"/orders/{order_id}/payment", headers=RETAILER).json()["data"]["razorpayOrderId"] == "order_rzp_2"
+    assert c.post(f"/orders/{order_id}/payment", headers=RETAILER).json()["data"]["razorpayOrderId"] == "order_rzp_1"
+    assert rzp.created == 1  # a second Razorpay order could be paid as well
+    assert webhook(c, "order_rzp_1", 114997).json()["data"]["result"] == "captured"
     rzp.fail = True
-    other = place(c).json()["data"]["id"]
+    other = confirmed_order(c)
     res = c.post(f"/orders/{other}/payment", headers=RETAILER)
     assert res.status_code == 502 and code(res) == "PAYMENT_PROVIDER_ERROR"
+
+
+def test_concurrent_payment_clicks_share_one_razorpay_order(ctx):
+    c = ctx["client"]
+    order_id = confirmed_order(c)
+    with ThreadPoolExecutor(4) as pool:
+        results = list(pool.map(lambda _: c.post(f"/orders/{order_id}/payment", headers=RETAILER), range(4)))
+    assert {r.json()["data"]["razorpayOrderId"] for r in results} == {"order_rzp_1"}
+    assert ctx["razorpay"].created == 1
+
+
+def test_payment_for_cancelled_order_is_due_for_refund(ctx):
+    c, pub = ctx["client"], ctx["outbox"]
+    order_id = confirmed_order(c)
+    c.post(f"/orders/{order_id}/payment", headers=RETAILER)
+    assert c.patch(f"/orders/{order_id}/status", json={"status": "cancelled"}, headers=RETAILER).status_code == 200
+    assert webhook(c, "order_rzp_1", 114997).json()["data"]["result"] == "refund_due"
+    assert webhook(c, "order_rzp_1", 114997).json()["data"]["result"] == "duplicate"
+    for headers in (RETAILER, WHOLESALER):
+        view = c.get(f"/orders/{order_id}", headers=headers).json()["data"]
+        assert (view["status"], view["paymentStatus"]) == ("cancelled", "refund_due")
+    assert "payment.completed" not in pub.topics()  # the seller is not told it was paid
+
+
+@pytest.mark.parametrize("amount, currency", [(1, "INR"), (114997, "USD")])
+def test_payment_that_does_not_match_the_order_is_due_for_refund(ctx, amount, currency):
+    c = ctx["client"]
+    order_id = confirmed_order(c)
+    c.post(f"/orders/{order_id}/payment", headers=RETAILER)
+    assert webhook(c, "order_rzp_1", amount, currency=currency).json()["data"]["result"] == "refund_due"
+    view = c.get(f"/orders/{order_id}", headers=RETAILER).json()["data"]
+    assert (view["status"], view["paymentStatus"]) == ("confirmed", "refund_due")
+    assert "payment.completed" not in ctx["outbox"].topics()
+
+
+def test_cancel_racing_the_payment_webhook(ctx):
+    c = ctx["client"]
+    for n in range(1, 6):
+        order_id = confirmed_order(c)
+        c.post(f"/orders/{order_id}/payment", headers=RETAILER)
+        with ThreadPoolExecutor(2) as pool:
+            cancel = pool.submit(c.patch, f"/orders/{order_id}/status", json={"status": "cancelled"}, headers=WHOLESALER)
+            paid = pool.submit(webhook, c, f"order_rzp_{n}", 114997)
+        view = c.get(f"/orders/{order_id}", headers=RETAILER).json()["data"]
+        outcome = (cancel.result().status_code, paid.result().json()["data"]["result"], view["status"], view["paymentStatus"])
+        assert outcome in [(200, "refund_due", "cancelled", "refund_due"), (409, "captured", "paid", "captured")]
+
+
+def test_webhook_failure_makes_razorpay_retry(ctx):
+    c = TestClient(ctx["client"].app, raise_server_exceptions=False)
+    order_id = confirmed_order(c)
+    c.post(f"/orders/{order_id}/payment", headers=RETAILER)
+    with ctx["engine"].begin() as conn:
+        conn.execute(text("ALTER TABLE outbox RENAME TO outbox_gone"))
+    assert webhook(c, "order_rzp_1", 114997).status_code == 500
+    with ctx["engine"].begin() as conn:
+        conn.execute(text("ALTER TABLE outbox_gone RENAME TO outbox"))
+    assert webhook(c, "order_rzp_1", 114997).json()["data"]["result"] == "captured"  # nothing was half-saved
+
+
+def test_webhook_body_is_capped(ctx):
+    body = b" " * (1024 * 1024 + 1)
+    res = ctx["client"].post("/payments/webhook", content=body, headers={"x-razorpay-signature": sign(body)})
+    assert (res.status_code, code(res)) == (413, "BODY_TOO_LARGE")
+
+
+def test_payment_needs_the_webhook_secret(ctx):
+    app = create_app(sessionmaker(ctx["engine"], expire_on_commit=False), FakeCatalog(), FakeRazorpay(), "", inventory=FakeInventory(), chat=FakeChat())
+    c = TestClient(app)
+    res = c.post(f"/orders/{confirmed_order(c)}/payment", headers=RETAILER)
+    assert (res.status_code, code(res)) == (503, "PAYMENTS_NOT_CONFIGURED")
+
+
+def pending_releases(engine):
+    with sessionmaker(engine)() as s:
+        return {r.order_id: r.restock for r in s.scalars(select(StockRelease))}
+
+
+def make_due(engine):
+    with engine.begin() as conn:
+        conn.execute(text("UPDATE stock_releases SET due_at = now() - interval '1 second'"))
+
+
+@pytest.mark.parametrize("who, headers", [("retailer", RETAILER), ("wholesaler", WHOLESALER)])
+def test_cancel_names_who_did_it(ctx, who, headers):
+    c = ctx["client"]
+    order_id = place(c).json()["data"]["id"]
+    assert c.patch(f"/orders/{order_id}/status", json={"status": "cancelled"}, headers=as_user("r2", "retailer")).status_code == 403
+    assert c.patch(f"/orders/{order_id}/status", json={"status": "cancelled"}, headers=headers).status_code == 200
+    payload = ctx["outbox"].events[-1][1]["payload"]
+    assert (payload["status"], payload["previousStatus"], payload["cancelledBy"]) == ("cancelled", "placed", who)
+
+
+def test_cancel_releases_stock_even_if_inventory_was_down(ctx):
+    c, inventory, sessions = ctx["client"], ctx["inventory"], sessionmaker(ctx["engine"])
+    inventory.stock = {1: 10}
+    order_id = place(c, [{"productId": 1, "qty": 10}]).json()["data"]["id"]
+    assert pending_releases(ctx["engine"]) == {}
+    inventory.down = True
+    assert c.patch(f"/orders/{order_id}/status", json={"status": "cancelled"}, headers=WHOLESALER).status_code == 200
+    assert release_due(sessions, inventory) == 0 and inventory.stock[1] == 0
+    inventory.down = False
+    make_due(ctx["engine"])
+    assert release_due(sessions, inventory) == 1 and inventory.stock[1] == 10
+    assert pending_releases(ctx["engine"]) == {}
+
+
+def test_stock_reserved_for_an_unsaved_order_is_released(ctx, monkeypatch):
+    c, inventory, sessions = ctx["client"], ctx["inventory"], sessionmaker(ctx["engine"])
+    inventory.stock = {1: 10}
+    reserve = inventory.reserve
+
+    def reserve_then_time_out(order_id, lines):
+        reserve(order_id, lines)
+        raise InventoryError(502, "INVENTORY_UNAVAILABLE", "could not reach inventory")
+
+    monkeypatch.setattr(inventory, "reserve", reserve_then_time_out)
+    assert place(c, [{"productId": 1, "qty": 10}]).status_code == 502
+    assert release_due(sessions, inventory) == 0  # not yet: the order might still be on its way
+    make_due(ctx["engine"])
+    assert release_due(sessions, inventory) == 1 and inventory.stock[1] == 10
+
+    # The database fails after the reserve.
+    monkeypatch.setattr(inventory, "reserve", reserve)
+    monkeypatch.setattr(app_module, "enqueue", lambda *a: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        place(c, [{"productId": 1, "qty": 10}])
+    assert inventory.stock[1] == 0
+    make_due(ctx["engine"])
+    assert release_due(sessions, inventory) == 1 and inventory.stock[1] == 10
+
+
+def test_order_is_refused_once_its_reservation_was_released(ctx, monkeypatch):
+    c, inventory, sessions = ctx["client"], ctx["inventory"], sessionmaker(ctx["engine"])
+    reserve = inventory.reserve
+
+    def slow_reserve(order_id, lines):
+        reserve(order_id, lines)
+        make_due(ctx["engine"])
+        release_due(sessions, inventory)
+
+    monkeypatch.setattr(inventory, "reserve", slow_reserve)
+    res = place(c)
+    assert (res.status_code, code(res)) == (503, "RESERVATION_EXPIRED")
+    assert c.get("/orders", headers=RETAILER).json()["meta"]["total"] == 0
+
+
+def test_paid_order_settles_its_reservation(ctx):
+    c, inventory = ctx["client"], ctx["inventory"]
+    inventory.stock = {1: 10, 2: 3}
+    order_id = confirmed_order(c)
+    c.post(f"/orders/{order_id}/payment", headers=RETAILER)
+    webhook(c, "order_rzp_1", 114997)
+    assert pending_releases(ctx["engine"]) == {order_id: False}
+    assert release_due(sessionmaker(ctx["engine"]), inventory) == 1
+    assert inventory.reservations == {} and inventory.stock == {1: 0, 2: 0}  # sold, not put back
+
+
+def test_unpaid_orders_are_cancelled_once_with_two_sweepers(ctx):
+    c, inventory, sessions = ctx["client"], ctx["inventory"], sessionmaker(ctx["engine"])
+    inventory.stock = {1: 40}
+    line = [{"productId": 1, "qty": 10}]
+    old = [place(c, line).json()["data"]["id"] for _ in range(3)]
+    c.patch(f"/orders/{old[0]}/status", json={"status": "confirmed"}, headers=WHOLESALER)
+    c.patch(f"/orders/{old[1]}/status", json={"status": "confirmed"}, headers=WHOLESALER)
+    c.post(f"/orders/{old[1]}/payment", headers=RETAILER)
+    assert webhook(c, "order_rzp_1", 100000).json()["data"]["result"] == "captured"
+    with sessions() as s:
+        for order in s.scalars(select(Order)):
+            order.created_at = datetime.now(timezone.utc) - timedelta(hours=73)
+        s.commit()
+    fresh = place(c, line).json()["data"]["id"]
+
+    with ThreadPoolExecutor(2) as pool:
+        assert sum(pool.map(lambda _: cancel_unpaid(sessions, timedelta(hours=72)), range(2))) == 2
+    status = {o["id"]: o["status"] for o in c.get("/orders", headers=RETAILER).json()["data"]}
+    assert status == {old[0]: "cancelled", old[1]: "paid", old[2]: "cancelled", fresh: "placed"}
+    cancelled = [e["payload"] for _, e in ctx["outbox"].events if e["payload"]["status"] == "cancelled"]
+    assert sorted(p["orderId"] for p in cancelled) == sorted([old[0], old[2]])
+    assert {p["cancelledBy"] for p in cancelled} == {"system"}
+    release_due(sessions, inventory)
+    assert inventory.stock[1] == 20  # 40 less the paid and the fresh order
+
+
+def test_quotes_run_together_and_are_capped(ctx, monkeypatch):
+    catalog, real = ctx["catalog"], ctx["catalog"].quote
+    monkeypatch.setattr(catalog, "products", {i: ("w1", 1, Decimal("1.00")) for i in range(1, 11)})
+    monkeypatch.setattr(catalog, "quote", lambda pid, qty: time.sleep(0.3) or real(pid, qty))
+    items = [{"productId": i, "qty": 1} for i in range(1, 11)]
+    started = time.monotonic()
+    res = place(ctx["client"], items)
+    assert res.status_code == 201 and time.monotonic() - started < 2  # 3 s one by one
+    assert [i["productId"] for i in res.json()["data"]["items"]] == list(range(1, 11))
+
+    monkeypatch.setattr(app_module, "LOOKUP_TIMEOUT", 0.05)
+    res = place(ctx["client"], items)
+    assert (res.status_code, code(res)) == (502, "CATALOG_UNAVAILABLE")
+
+
+def test_inventory_client_reports_unconfirmed_closes():
+    def client(status):
+        inv = InventoryClient("http://inventory")
+        inv._http = httpx.Client(base_url="http://inventory", transport=httpx.MockTransport(lambda r: httpx.Response(status)))
+        return inv
+
+    assert client(200).release("o1") is True and client(200).settle("o1") is True
+    assert client(503).release("o1") is False and client(405).settle("o1") is False
 
 
 def test_webhook_ignores_unknown_and_unrelated_events(ctx):
@@ -467,7 +709,8 @@ def test_migrations_adopt_create_all_database(engine):
     Base.metadata.create_all(engine)  # a database from before migrations, which had no offer_id yet
     with engine.begin() as conn:
         conn.execute(text("ALTER TABLE order_items DROP COLUMN offer_id"))
+        conn.execute(text("DROP TABLE stock_releases"))
     init_db(engine)
     with engine.connect() as conn:
-        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0002"
+        assert conn.execute(text("SELECT version_num FROM alembic_version")).scalar_one() == "0003"
         assert compare_metadata(MigrationContext.configure(conn), Base.metadata) == []
