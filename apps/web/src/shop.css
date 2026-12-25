@@ -1,0 +1,127 @@
+/* Public pages: home, catalogue, product, seller, verify, login. */
+.shop-wrap { max-width: var(--wide); margin-inline: auto; padding-inline: var(--gap); }
+.shop-gap { margin-top: 1rem; }
+.shop-text { white-space: pre-line; overflow-wrap: anywhere; }
+.shop-section { margin-top: 3.5rem; display: grid; gap: 1.1rem; }
+
+/* Home: the hero is the example record. Four equal bands of cloth, each with the tag of the person it stands for. */
+.shop-hero { display: grid; background: var(--mayil); }
+.shop-hero > * { grid-area: 1 / 1; }
+.shop-weave { position: relative; }
+.shop-weave ol {
+  position: relative; list-style: none; margin: 0; height: 100%; min-height: max(38rem, 100svh - 10rem);
+  padding: 0 max(var(--gap), (100% - var(--wide)) / 2 + var(--gap)); display: grid; grid-auto-rows: 1fr; justify-items: end; align-items: center;
+}
+.shop-tag { width: 17.5rem; padding: 0.7rem 1rem; background: var(--paper); border-left: 6px solid var(--zari); }
+.shop-tag h2 { font-size: 1.1rem; }
+.shop-tag p { line-height: 1.35; margin-top: 0.15rem; }
+.shop-tag button { min-height: 2.75rem; margin: 0 0 -0.5rem -0.5rem; }
+.shop-tag.bad { background: var(--bad-bg); border-color: var(--bad); }
+.shop-tag.bad p { color: var(--bad); font-weight: 600; }
+.shop-label {
+  z-index: 1; align-self: center; margin-left: max(var(--gap), (100% - var(--wide)) / 2 + var(--gap)); width: min(38rem, 52%);
+  padding: 2.5rem; background: var(--cotton); display: grid; gap: 1.25rem;
+}
+.shop-label h1 { font-size: clamp(2.1rem, 1rem + 3.1vw, 3.9rem); line-height: 1; }
+/* Keep each phrase on one line where it fits. */
+.shop-label h1 span { display: inline-block; }
+.shop-label p { font-size: 1.15rem; }
+.shop-result { background: var(--good-bg); color: var(--good); }
+.shop-result.bad { background: var(--bad-bg); color: var(--bad); }
+.shop-result p { padding-block: 1rem; min-height: 3.6rem; }
+.shop-why { display: grid; grid-template-columns: 1fr 1.6fr; gap: var(--gap); padding-block: 5rem; }
+.shop-why h2, .shop-job h2, .shop-check-band h2 { font-size: clamp(1.6rem, 1.2rem + 1.5vw, 2.3rem); font-stretch: 122%; font-weight: 740; }
+.shop-why .stack { font-size: 1.12rem; }
+.shop-job { padding-bottom: 5rem; }
+.shop-job .page-head p { margin-top: 0.6rem; }
+.shop-check-band { background: var(--mayil); color: #fff; }
+.shop-check-band .shop-wrap { padding-block: 4.5rem; display: grid; grid-template-columns: 1.1fr 1fr; gap: 3rem 5rem; }
+.shop-check-band :focus-visible { outline-color: var(--zari); }
+.shop-check-band dl > div { padding: 0.9rem 0; border-top: 1px solid #ffffff40; }
+.shop-check-band dt { font-weight: 680; font-size: 1.1rem; }
+.shop-join { padding-block: 3.5rem; display: grid; gap: 0.6rem; }
+
+/* Listings */
+.shop-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 15.5rem), 1fr)); gap: 2.2rem var(--gap); }
+.shop-grid a { display: block; color: inherit; text-decoration: none; }
+.shop-grid h3 { margin: 0.8rem 0 0.35rem; font-stretch: 100%; line-height: 1.25; overflow-wrap: anywhere; }
+.shop-grid a:hover h3 { text-decoration: underline; }
+.shop-filters { display: grid; grid-template-columns: 1.6fr 1fr; gap: 1rem var(--gap); align-items: end; margin-bottom: 2rem; }
+.shop-found { margin-bottom: 1.5rem; }
+.shop-pager { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 1rem; margin-top: 2.5rem; }
+.shop-code { max-width: 32rem; }
+
+/* Product */
+.shop-product { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr); gap: 2rem 3rem; align-items: start; }
+.shop-product h1 { font-size: clamp(1.7rem, 1.3rem + 1.5vw, 2.5rem); overflow-wrap: anywhere; }
+.shop-gallery { display: grid; gap: 0.75rem; }
+.shop-thumbs { display: grid; grid-template-columns: repeat(auto-fill, minmax(4.5rem, 1fr)); gap: 0.6rem; }
+.shop-thumbs button { display: block; padding: 0; background: none; }
+.shop-thumbs button[aria-pressed='true'] { outline: 3px solid var(--mayil); outline-offset: 2px; }
+.shop-buy { display: grid; gap: 1.1rem; background: var(--paper); padding: 1.25rem; border-radius: 10px; }
+.shop-buy .on { background: var(--mayil-mist); font-weight: 680; }
+.shop-buy .on td:first-child { box-shadow: inset 4px 0 var(--mayil); }
+.shop-sum { display: grid; grid-template-columns: 11rem 1fr; gap: 0.8rem 1.5rem; align-items: center; }
+.shop-sum > p { grid-column: 1 / -1; }
+.shop-sum output { display: grid; }
+.shop-sum strong { font-size: 2rem; line-height: 1.15; font-stretch: 115%; font-weight: 740; overflow-wrap: anywhere; }
+.shop-problem { color: var(--bad); font-weight: 600; }
+.shop-seller { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 0.75rem 2rem; padding: 0.5rem 0; }
+.shop-seller h2 { font-size: 1.2rem; }
+.shop-score strong { font-size: 2.6rem; line-height: 1; font-stretch: 115%; font-weight: 740; }
+
+/* Seller */
+.shop-business { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 24rem), 1fr)); gap: 2.5rem 4rem; }
+.shop-facts > div { display: grid; grid-template-columns: 9.5rem 1fr; gap: 0 1rem; padding: 0.6rem 0; border-top: 1px solid var(--line); }
+.shop-facts dt { color: var(--ink-soft); }
+.shop-facts dd { overflow-wrap: anywhere; }
+.shop-certs { display: grid; gap: 0.4rem; }
+.shop-reviews > li { display: grid; gap: 0.3rem; padding: 1rem 0; border-top: 1px solid var(--line); }
+
+/* Verify */
+.shop-verdict { padding: 1.25rem 1.5rem; display: grid; gap: 0.6rem; justify-items: start; border-left: 8px solid; border-radius: 0 10px 10px 0; }
+.shop-verdict h2 { font-size: 1.6rem; }
+.shop-verdict p { color: var(--ink); }
+.shop-verdict.good { background: var(--good-bg); color: var(--good); }
+.shop-verdict.bad { background: var(--bad-bg); color: var(--bad); }
+.shop-verdict.wait { background: var(--wait-bg); color: var(--wait); }
+.shop-verdict.info { background: var(--info-bg); color: var(--info); }
+.shop-record { margin-top: 2.5rem; display: grid; gap: 1.1rem; }
+.shop-chain { display: grid; grid-template-columns: minmax(6rem, 42%) 1fr; background: var(--paper); }
+.shop-chain-cloth { position: relative; background: var(--mayil); }
+.shop-chain-list { display: grid; grid-auto-rows: 1fr; }
+.shop-chain-list li { padding: 1rem 1.25rem; min-height: 8.5rem; display: grid; align-content: center; gap: 0.1rem; overflow-wrap: anywhere; }
+.shop-chain-list li + li { border-top: 1px solid var(--line); }
+.shop-chain-list .bad { background: var(--bad-bg); color: var(--bad); }
+.shop-chain-list .bad .muted { color: inherit; }
+.shop-details summary { cursor: pointer; padding: 0.7rem 0; font-weight: 600; color: var(--rani); }
+.shop-details dl { display: grid; gap: 1.2rem; margin-top: 1rem; }
+.shop-details dt { font-weight: 600; }
+.shop-another { margin-top: 3rem; padding-top: 2rem; border-top: 1px solid var(--line); display: grid; gap: 1rem; }
+
+/* Log in */
+.shop-login { max-width: 30rem; margin-inline: auto; }
+.shop-roles { border: 0; margin: 0; padding: 0; display: grid; gap: 0.5rem; min-width: 0; }
+.shop-roles legend { font-weight: 600; padding: 0; margin-bottom: 0.4rem; }
+.shop-roles label { display: flex; gap: 0.8rem; align-items: center; padding: 0.7rem 0.9rem; background: var(--paper); border: 1px solid #83989a; border-radius: 6px; cursor: pointer; }
+.shop-roles label:has(:checked) { border-color: var(--rani); box-shadow: inset 0 0 0 1px var(--rani); }
+.shop-roles input { flex: none; }
+.shop-roles b { display: block; }
+.shop-check { display: flex; align-items: center; gap: 0.6rem; min-height: 2.75rem; }
+.shop-switch { margin-top: 1rem; }
+
+@media (max-width: 900px) {
+  .shop-hero > * { grid-area: auto; }
+  .shop-label { width: auto; margin: 0; padding: 1.75rem var(--gap); }
+  .shop-weave ol { min-height: 36rem; }
+  .shop-product, .shop-why, .shop-check-band .shop-wrap { grid-template-columns: minmax(0, 1fr); }
+  .shop-why { padding-block: 3rem; }
+}
+@media (max-width: 720px) {
+  .shop-filters { grid-template-columns: 1fr; }
+  .shop-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 1.6rem 0.9rem; }
+  .shop-chain { margin-inline: calc(-1 * var(--gap)); }
+  .shop-chain-list li { padding-inline: 1rem; }
+  .shop-sum { grid-template-columns: minmax(0, 1fr); }
+  .shop-tag { width: 15.5rem; }
+}
