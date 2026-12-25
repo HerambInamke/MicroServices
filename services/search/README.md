@@ -13,10 +13,16 @@ wholesalers appear on the next admin reindex, which rebuilds everything from the
 | `GET /search/suggest?q=` | public |
 | `POST /search/reindex` | admin |
 
+Products carry `imageIds` (media ids, the first is the cover); products indexed before images existed return `[]`.
+On start the service adds that field to an existing index, so an upgrade needs no reindex.
+
+A reindex empties the index and fills it again, so searches return little for a few seconds. Events wait until it ends.
+
 ## Events
 
 Consumes `product.changed` (catalog) and `design.changed`
-(counterfeit-detection), group `search`.
+(counterfeit-detection), group `search`. While Elasticsearch is down the consumer waits and retries; an event that
+can never be applied is logged and skipped. Run one replica: the reindex lock lives in the process.
 
 ## Configuration
 

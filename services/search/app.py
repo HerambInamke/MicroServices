@@ -66,8 +66,9 @@ def create_app(index, products, profiles, designs) -> FastAPI:
         log.exception("unhandled error")
         return error(500, "INTERNAL", "something went wrong")
 
+    # async: runs outside the thread pool, so it answers while slow searches fill the pool.
     @app.get("/health")
-    def health_check():
+    async def health_check():
         return {"status": "ok", "service": "search"}
 
     @app.get("/search")
@@ -86,16 +87,17 @@ def create_app(index, products, profiles, designs) -> FastAPI:
 
     @app.post("/search/reindex")
     def reindex(_: str = Depends(admin)):
-        # Read everything first so a source outage leaves the current index untouched.
-        product_rows, profile_rows, design_rows = products.all(), profiles.all(), designs.all()
-        names = {p["id"]: p["name"] for p in product_rows}
-        docs = (
-            [product_doc(p) for p in product_rows]
-            + [wholesaler_doc(p) for p in profile_rows]
-            + [design_doc(d, names) for d in design_rows]
-        )
-        index.reset()
-        index.bulk(docs)
+        with index.lock:
+            # Read everything first so a source outage leaves the current index untouched.
+            product_rows, profile_rows, design_rows = products.all(), profiles.all(), designs.all()
+            names = {p["id"]: p["name"] for p in product_rows}
+            docs = (
+                [product_doc(p) for p in product_rows]
+                + [wholesaler_doc(p) for p in profile_rows]
+                + [design_doc(d, names) for d in design_rows]
+            )
+            index.reset()
+            index.bulk(docs)
         return ok({"products": len(product_rows), "wholesalers": len(profile_rows), "designs": len(design_rows)})
 
     return app

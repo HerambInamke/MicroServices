@@ -1,6 +1,11 @@
 """One Elasticsearch index holds products, wholesalers and designs, told apart by `type`."""
 
-from elasticsearch import Elasticsearch, NotFoundError, helpers
+import logging
+import threading
+
+from elasticsearch import BadRequestError, Elasticsearch, NotFoundError, helpers
+
+log = logging.getLogger("search")
 
 MAPPINGS = {
     "properties": {
@@ -13,6 +18,7 @@ MAPPINGS = {
         "productId": {"type": "long"},
         "categoryId": {"type": "long"},
         "basePrice": {"type": "double"},
+        "imageIds": {"type": "keyword", "index": False},
     }
 }
 
@@ -20,10 +26,20 @@ MAPPINGS = {
 class SearchIndex:
     def __init__(self, es: Elasticsearch, name: str = "search"):
         self.es, self.name = es, name
+        # Held by a reindex and around each event, so an event waits for the reindex instead of being wiped by it or
+        # landing between delete and create, where Elasticsearch would auto-create the index with the wrong mapping.
+        # shortcut: works inside one process; with two replicas, build a new index and swap an alias.
+        self.lock = threading.Lock()
 
     def ensure(self) -> None:
         if not self.es.indices.exists(index=self.name):
             self.es.indices.create(index=self.name, mappings=MAPPINGS)
+            return
+        # An index from before product images: add the field in place, no reindex needed.
+        try:
+            self.es.indices.put_mapping(index=self.name, properties={"imageIds": MAPPINGS["properties"]["imageIds"]})
+        except BadRequestError as e:
+            log.warning("the index has a different imageIds mapping, POST /search/reindex rebuilds it: %s", e)
 
     def reset(self) -> None:
         self.es.indices.delete(index=self.name, ignore_unavailable=True)
@@ -40,14 +56,17 @@ class SearchIndex:
 
     def bulk(self, docs: list[dict]) -> None:
         actions = ({"_index": self.name, "_id": f"{d['type']}:{d['id']}", "_source": _stored(d)} for d in docs)
-        helpers.bulk(self.es, actions, refresh="wait_for")
+        # One document Elasticsearch refuses (e.g. a control character in a name) must not lose all the others.
+        _, errors = helpers.bulk(self.es, actions, refresh="wait_for", raise_on_error=False)
+        for e in errors:
+            log.error("not indexed: %s", e)
 
     def search(self, q: str, doc_type: str | None, page: int, limit: int) -> tuple[list[dict], int]:
         query = {"bool": {"must": {"multi_match": {"query": q, "fields": ["name^3", "description"], "fuzziness": "AUTO"}}}}
         if doc_type:
             query["bool"]["filter"] = {"term": {"type": doc_type}}
         res = self.es.search(index=self.name, query=query, from_=(page - 1) * limit, size=limit, source_excludes=["suggest"])
-        return [h["_source"] for h in res["hits"]["hits"]], res["hits"]["total"]["value"]
+        return [_view(h["_source"]) for h in res["hits"]["hits"]], res["hits"]["total"]["value"]
 
     def suggest(self, q: str) -> list[str]:
         res = self.es.search(
@@ -62,6 +81,11 @@ def _stored(doc: dict) -> dict:
     return doc | {"id": str(doc["id"]), "suggest": [doc["name"]]}
 
 
+def _view(source: dict) -> dict:
+    """Products indexed before images existed have no imageIds."""
+    return {"imageIds": []} | source if source["type"] == "product" else source
+
+
 def product_doc(p: dict) -> dict:
     """From a catalog product view or a product.* event payload."""
     return {
@@ -72,6 +96,7 @@ def product_doc(p: dict) -> dict:
         "wholesalerId": p["wholesalerId"],
         "categoryId": p.get("categoryId"),
         "basePrice": float(p["basePrice"]) if p.get("basePrice") is not None else None,
+        "imageIds": p.get("imageIds") or [],
     }
 
 
