@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"strconv"
+	"syscall"
 	"time"
 )
 
@@ -45,6 +48,30 @@ func retry(what string, fn func() error) {
 	log.Fatalf("%s unavailable: %v", what, err)
 }
 
+// serve runs h until SIGTERM or SIGINT, then lets requests in flight finish. Docker kills the container after 10s; an
+// accept still waiting for the chain by then is finished by resumeAccepts after the restart.
+func serve(addr string, h http.Handler) error {
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	srv := &http.Server{
+		Addr: addr, Handler: h, ReadHeaderTimeout: 10 * time.Second, ReadTimeout: 30 * time.Second,
+		WriteTimeout: acceptTimeout + 30*time.Second, IdleTimeout: 2 * time.Minute,
+	}
+	failed := make(chan error, 1)
+	go func() { failed <- srv.ListenAndServe() }()
+	select {
+	case err := <-failed:
+		return err
+	case <-ctx.Done():
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(ctx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		return err
+	}
+	return nil
+}
+
 func main() {
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -57,6 +84,7 @@ func main() {
 		store, err = newImmuStore(context.Background(), host, user, pass, db)
 		return err
 	})
+	retry("piece index", func() error { return store.backfillIndex(context.Background()) })
 
 	var chain *ethChain
 	rpcURL, relayerKey, contract := requireEnv("CHAIN_RPC_URL"), requireEnv("RELAYER_KEY"), requireEnv("CONTRACT_ADDRESS")
@@ -78,9 +106,14 @@ func main() {
 		users: newAuthClient(requireEnv("AUTH_URL")),
 		chain: chain,
 	}
+	go func() {
+		for ; ; time.Sleep(time.Minute) {
+			srv.resumeAccepts(context.Background())
+		}
+	}()
 
 	log.Printf("Provenance Ledger Service starting on port %s", port)
-	if err := http.ListenAndServe(":"+port, srv.routes()); err != nil {
+	if err := serve(":"+port, srv.routes()); err != nil {
 		log.Fatalf("Server failed to start: %v", err)
 	}
 }

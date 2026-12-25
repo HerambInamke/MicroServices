@@ -26,7 +26,8 @@ type Store interface {
 	GetByCode(ctx context.Context, code string) (Record, error)
 	// Create stores rec unless the piece already has a code; either way it returns the stored record.
 	Create(ctx context.Context, rec Record) (Record, error)
-	// LogScan records a scan attributed to the cached owner; ErrNotFound for an unknown code.
+	// LogScan records a scan attributed to the cached owner, at most one a minute per code; ErrNotFound for an
+	// unknown code.
 	LogScan(ctx context.Context, code string) error
 	// ApplyHandoff moves the cached owner forward; events at or behind eventCount are no-ops.
 	ApplyHandoff(ctx context.Context, pieceID, ownerID string, eventCount int, ledgerRef string) error
@@ -87,14 +88,22 @@ func (s *pgStore) ApplyHandoff(ctx context.Context, pieceID, ownerID string, eve
 	return err
 }
 
+// PruneScans deletes scans older than a year.
+func (s *pgStore) PruneScans(ctx context.Context) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM scans WHERE scanned_at < now() - interval '1 year'`)
+	return err
+}
+
 func (s *pgStore) LogScan(ctx context.Context, code string) error {
-	tag, err := s.pool.Exec(ctx, `INSERT INTO scans (qr_code, owner_id)
-		SELECT qr_code, current_owner_id FROM pieces WHERE qr_code = $1`, code)
-	if err != nil {
-		return err
-	}
-	if tag.RowsAffected() == 0 {
+	// Anyone can call this without logging in, so a repeat within a minute is not stored: one caller can neither
+	// inflate a piece's scans nor fill the table.
+	var known bool
+	err := s.pool.QueryRow(ctx, `WITH piece AS (SELECT qr_code, current_owner_id FROM pieces WHERE qr_code = $1),
+		logged AS (INSERT INTO scans (qr_code, owner_id) SELECT qr_code, current_owner_id FROM piece
+			WHERE NOT EXISTS (SELECT 1 FROM scans WHERE qr_code = $1 AND scanned_at > now() - interval '1 minute'))
+		SELECT EXISTS (SELECT 1 FROM piece)`, code).Scan(&known)
+	if err == nil && !known {
 		return ErrNotFound
 	}
-	return nil
+	return err
 }

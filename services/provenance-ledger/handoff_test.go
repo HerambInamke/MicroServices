@@ -3,10 +3,13 @@ package main
 import (
 	"context"
 	"crypto/ecdsa"
+	"errors"
 	"math/big"
 	"net/http"
 	"os"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/accounts"
 	"github.com/ethereum/go-ethereum/common"
@@ -79,7 +82,8 @@ func TestHandoffOfferThenSignedAccept(t *testing.T) {
 	if !common.IsHexAddress(f.st.events[f.pieceID][1].ActorAddress) {
 		t.Fatalf("actor address missing: %+v", f.st.events[f.pieceID][1])
 	}
-	if sent := f.st.published(); len(sent) != 2 || sent[1] != (published{"piece.handoff.signed", "PieceHandoffSigned", f.pieceID}) {
+	if sent := f.st.published(); len(sent) != 3 || sent[1] != (published{"piece.handoff.offered", "PieceHandoffOffered", f.pieceID}) ||
+		sent[2] != (published{"piece.handoff.signed", "PieceHandoffSigned", f.pieceID}) {
 		t.Fatalf("unexpected events: %v", sent)
 	}
 
@@ -184,6 +188,107 @@ func TestHandoffChainFailureKeepsOffer(t *testing.T) {
 	}
 }
 
+// When the chain took the handoff but we could not confirm it, the claim stays (no redirect, no second accept, no
+// false alarm from verify) and resumeAccepts finishes it.
+func TestUnconfirmedAcceptIsFinishedLater(t *testing.T) {
+	f := newHandoffFixture(t)
+	path := "/pieces/" + f.pieceID + "/handoffs"
+	body := `{"signature":"` + personalSign(t, f.dyeKey, f.offer(t, "d1")) + `"}`
+	f.chain.lost = true
+	if code, env := do(t, f.s, "POST", path+"/accept", "d1", "dye-house", body); code != http.StatusGatewayTimeout {
+		t.Fatalf("unconfirmed: want 504, got %d: %v", code, env)
+	}
+	f.chain.lost = false
+	for _, c := range []struct{ name, method, path, user, role, body string }{
+		{"redirect", "POST", path, "w1", "weaver", `{"toUserId":"h1"}`},
+		{"withdraw", "DELETE", path, "w1", "weaver", ""},
+		{"accept again", "POST", path + "/accept", "d1", "dye-house", body},
+	} {
+		if code, env := do(t, f.s, c.method, c.path, c.user, c.role, c.body); code != http.StatusConflict {
+			t.Errorf("%s: want 409, got %d: %v", c.name, code, env)
+		}
+	}
+	if v := verifyResult(t, f); v["verified"] != true {
+		t.Fatalf("a handoff in progress must not fail verification: %v", v)
+	}
+	_, env := do(t, f.s, "GET", "/pieces/"+f.pieceID, "d1", "dye-house", "")
+	if o := env["data"].(map[string]any)["pendingHandoff"].(map[string]any); o["accepting"] != true || o["claim"] != nil {
+		t.Fatalf("recipient's view of the offer: %v", o)
+	}
+
+	f.s.resumeAccepts(context.Background()) // too soon: the accept could still be running
+	if p := f.st.pieces[f.pieceID]; p.OwnerID != "w1" {
+		t.Fatalf("a recent claim was resumed: %+v", p)
+	}
+	f.st.pieces[f.pieceID].Pending.Claim.At = time.Now().Add(-resumeAfter)
+	f.s.resumeAccepts(context.Background())
+	if p := f.st.pieces[f.pieceID]; p.OwnerID != "d1" || p.Pending != nil || f.st.events[f.pieceID][1].TxHash != "0xtx1" {
+		t.Fatalf("handoff not finished: %+v", p)
+	}
+	if v := verifyResult(t, f); v["verified"] != true || v["onChainCount"] != float64(1) {
+		t.Fatalf("after resuming: %v", v)
+	}
+}
+
+func TestWithdrawOffer(t *testing.T) {
+	f := newHandoffFixture(t)
+	path := "/pieces/" + f.pieceID + "/handoffs"
+	if code, _ := do(t, f.s, "DELETE", path, "w1", "weaver", ""); code != http.StatusConflict {
+		t.Fatalf("nothing to withdraw: want 409, got %d", code)
+	}
+	hash := f.offer(t, "d1")
+	if code, _ := do(t, f.s, "DELETE", path, "h1", "wholesaler", ""); code != http.StatusForbidden {
+		t.Fatalf("not the owner: want 403, got %d", code)
+	}
+	if code, env := do(t, f.s, "DELETE", path, "w1", "weaver", ""); code != http.StatusOK || env["data"].(map[string]any)["pendingHandoff"] != nil {
+		t.Fatalf("withdraw: want 200 without an offer, got %d: %v", code, env)
+	}
+	if code, _ := do(t, f.s, "POST", path+"/accept", "d1", "dye-house", `{"signature":"`+personalSign(t, f.dyeKey, hash)+`"}`); code != http.StatusConflict {
+		t.Fatalf("accepting a withdrawn offer: want 409, got %d", code)
+	}
+}
+
+func TestMine(t *testing.T) {
+	f := newHandoffFixture(t)
+	if code, _ := do(t, f.s, "GET", "/pieces/mine", "", "", ""); code != http.StatusUnauthorized {
+		t.Fatalf("anonymous: want 401, got %d", code)
+	}
+	f.offer(t, "d1")
+	lists := func(user string) (owned, incoming []any) {
+		t.Helper()
+		code, env := do(t, f.s, "GET", "/pieces/mine", user, "", "")
+		if code != http.StatusOK {
+			t.Fatalf("%s: want 200, got %d: %v", user, code, env)
+		}
+		data := env["data"].(map[string]any)
+		return data["owned"].([]any), data["incoming"].([]any) // panics on null
+	}
+	if owned, incoming := lists("w1"); len(owned) != 1 || len(incoming) != 0 || owned[0].(map[string]any)["id"] != f.pieceID {
+		t.Fatalf("owner: %v %v", owned, incoming)
+	}
+	if owned, incoming := lists("d1"); len(owned) != 0 || len(incoming) != 1 || incoming[0].(map[string]any)["pendingHandoff"].(map[string]any)["dataHash"] == "" {
+		t.Fatalf("recipient: %v %v", owned, incoming)
+	}
+	if owned, incoming := lists("h1"); len(owned) != 0 || len(incoming) != 0 {
+		t.Fatalf("stranger: %v %v", owned, incoming)
+	}
+}
+
+func TestPendingOfferIsOnlyShownToItsParties(t *testing.T) {
+	f := newHandoffFixture(t)
+	f.offer(t, "d1")
+	for user, visible := range map[string]bool{"": false, "h1": false, "w1": true, "d1": true} {
+		_, env := do(t, f.s, "GET", "/pieces/"+f.pieceID, user, "", "")
+		if got := env["data"].(map[string]any)["pendingHandoff"] != nil; got != visible {
+			t.Errorf("piece as %q: offer visible %v, want %v", user, got, visible)
+		}
+		_, env = do(t, f.s, "GET", "/pieces/"+f.pieceID+"/history", user, "", "")
+		if got := env["data"].(map[string]any)["piece"].(map[string]any)["pendingHandoff"] != nil; got != visible {
+			t.Errorf("history as %q: offer visible %v, want %v", user, got, visible)
+		}
+	}
+}
+
 // handedOff runs one full w1 -> d1 handoff on the fixture's piece.
 func (f *handoffFixture) handedOff(t *testing.T) {
 	t.Helper()
@@ -242,12 +347,34 @@ func TestVerifyDetectsTamperedMirror(t *testing.T) {
 	}
 }
 
+func TestVerifyDetectsEditedPeople(t *testing.T) {
+	for i, who := range []string{"registration", "handoff"} {
+		f := newHandoffFixture(t)
+		f.handedOff(t)
+		f.st.events[f.pieceID][i].UserID = "someone-else"
+		v := verifyResult(t, f)
+		if m, _ := v["mismatch"].(map[string]any); v["verified"] != false || m["index"] != float64(1) {
+			t.Fatalf("an edited user in the %s entry must fail verification: %v", who, v)
+		}
+	}
+}
+
 func TestVerifyDetectsMissingMirror(t *testing.T) {
 	f := newHandoffFixture(t)
 	f.handedOff(t)
 	f.st.events[f.pieceID] = f.st.events[f.pieceID][:1] // the mirror lost the handoff
 	if v := verifyResult(t, f); v["verified"] != false || v["mismatch"].(map[string]any)["index"] != float64(-1) {
 		t.Fatalf("count mismatch must fail verification: %v", v)
+	}
+}
+
+func TestVerifyMissingOnChain(t *testing.T) {
+	f := newHandoffFixture(t)
+	f.handedOff(t)
+	clear(f.chain.pieces)
+	v := verifyResult(t, f)
+	if v["verified"] != false || v["mismatch"].(map[string]any)["reason"] != "the contract does not hold all of this piece's handoffs" {
+		t.Fatalf("missing chain history needs its own reason: %v", v)
 	}
 }
 
@@ -273,17 +400,74 @@ func TestRecoverSignerRejectsHighS(t *testing.T) {
 	}
 }
 
-// Runs against the compose anvil + deployed contract when TEST_CHAIN_RPC_URL is set.
-func TestEthChainRecordIsIdempotent(t *testing.T) {
+// newTestEthChain uses the compose anvil + deployed contract; the test is skipped when TEST_CHAIN_RPC_URL is unset.
+func newTestEthChain(t *testing.T) *ethChain {
+	t.Helper()
 	rpc := os.Getenv("TEST_CHAIN_RPC_URL")
 	if rpc == "" {
 		t.Skip("TEST_CHAIN_RPC_URL not set")
 	}
-	ctx := context.Background()
-	c, err := newEthChain(ctx, rpc, "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80", "0x5FbDB2315678afecb367f032d93F642f64180aa3", 0)
+	c, err := newEthChain(context.Background(), rpc, "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80", "0x5FbDB2315678afecb367f032d93F642f64180aa3", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return c
+}
+
+// One relayer key serves every handoff, so concurrent ones must not collide on a nonce.
+func TestEthChainConcurrentRecords(t *testing.T) {
+	c := newTestEthChain(t)
+	key, _ := crypto.GenerateKey()
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		pid := chainPieceID(uuid.NewString())
+		h := handoffHash(pid, common.Hash{}, "w1", "d1", "dye-house")
+		sig, _ := hexutil.Decode(personalSign(t, key, common.Hash(h).Hex()))
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := c.Record(context.Background(), pid, "dye-house", h, sig); err != nil {
+				t.Errorf("concurrent record: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+// A tx that is sent but not mined in time is reported as unconfirmed, and recording again finds it once it is mined.
+func TestEthChainUnminedTxIsUnconfirmed(t *testing.T) {
+	c := newTestEthChain(t)
+	ctx := context.Background()
+	rpc := func(method string, args ...any) {
+		t.Helper()
+		if err := c.client.Client().CallContext(ctx, nil, method, args...); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key, _ := crypto.GenerateKey()
+	pid := chainPieceID(uuid.NewString())
+	h := handoffHash(pid, common.Hash{}, "w1", "d1", "dye-house")
+	sig, _ := hexutil.Decode(personalSign(t, key, common.Hash(h).Hex()))
+
+	rpc("evm_setAutomine", false)
+	defer rpc("evm_setAutomine", true)
+	short, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	if _, err := c.Record(short, pid, "dye-house", h, sig); !errors.Is(err, errUnconfirmed) {
+		t.Fatalf("unmined tx: want errUnconfirmed, got %v", err)
+	}
+	rpc("anvil_mine", hexutil.EncodeUint64(1))
+	if tx, err := c.Record(ctx, pid, "dye-house", h, sig); err != nil || tx == "" {
+		t.Fatalf("record after mining: %q %v", tx, err)
+	}
+	if evs, err := c.History(ctx, pid); err != nil || len(evs) != 1 {
+		t.Fatalf("want one on-chain entry, got %+v (%v)", evs, err)
+	}
+}
+
+func TestEthChainRecordIsIdempotent(t *testing.T) {
+	c := newTestEthChain(t)
+	ctx := context.Background()
 	key, _ := crypto.GenerateKey()
 	pid := chainPieceID(uuid.NewString())
 	h := handoffHash(pid, common.Hash{}, "w1", "d1", "dye-house")

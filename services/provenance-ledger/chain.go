@@ -28,6 +28,8 @@ var registryABI string
 type Chain interface {
 	// Record anchors a signed handoff and returns its tx hash. Recording a dataHash that is
 	// already on-chain returns the original tx hash, so a retry after a failed mirror is safe.
+	// It fails with errUnconfirmed when the handoff is, or may still get, on-chain; any other error
+	// means this call sent nothing.
 	Record(ctx context.Context, pieceID [32]byte, role string, dataHash [32]byte, sig []byte) (string, error)
 	History(ctx context.Context, pieceID [32]byte) ([]ChainEvent, error)
 }
@@ -41,6 +43,8 @@ type ChainEvent struct {
 }
 
 var errBadSignature = errors.New("signature must be a 0x-prefixed 65-byte hex string")
+
+var errUnconfirmed = errors.New("handoff not confirmed on-chain")
 
 func chainPieceID(id string) [32]byte { return crypto.Keccak256Hash([]byte(id)) }
 
@@ -129,25 +133,43 @@ func (c *ethChain) Record(ctx context.Context, pieceID [32]byte, role string, da
 		return "", err
 	}
 	if out[0].(bool) {
-		return c.findRecord(ctx, pieceID, dataHash)
+		txHash, err := c.findRecord(ctx, pieceID, dataHash)
+		if err != nil {
+			return "", fmt.Errorf("%w: recorded, but its tx was not found: %v", errUnconfirmed, err)
+		}
+		return txHash, nil
 	}
 
-	c.sendMu.Lock()
-	opts := *c.auth
-	opts.Context = ctx
-	tx, err := c.contract.Transact(&opts, "record", pieceID, role, dataHash, sig)
-	c.sendMu.Unlock()
+	tx, err := c.send(ctx, pieceID, role, dataHash, sig)
 	if err != nil {
 		return "", err
 	}
 	receipt, err := bind.WaitMined(ctx, c.client, tx)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%w: waiting for tx %s: %v", errUnconfirmed, tx.Hash().Hex(), err)
 	}
 	if receipt.Status != types.ReceiptStatusSuccessful {
-		return "", fmt.Errorf("record tx %s reverted", tx.Hash().Hex())
+		// Gas estimation passed, so an earlier tx for the same dataHash most likely got in first.
+		return "", fmt.Errorf("%w: tx %s reverted", errUnconfirmed, tx.Hash().Hex())
 	}
 	return tx.Hash().Hex(), nil
+}
+
+func (c *ethChain) send(ctx context.Context, pieceID [32]byte, role string, dataHash [32]byte, sig []byte) (*types.Transaction, error) {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
+	opts := *c.auth
+	opts.Context = ctx
+	opts.NoSend = true
+	tx, err := c.contract.Transact(&opts, "record", pieceID, role, dataHash, sig)
+	if err != nil {
+		return nil, err
+	}
+	if err := c.client.SendTransaction(ctx, tx); err != nil {
+		// The node may have taken it before the call failed.
+		return nil, fmt.Errorf("%w: sending tx %s: %v", errUnconfirmed, tx.Hash().Hex(), err)
+	}
+	return tx, nil
 }
 
 func (c *ethChain) History(ctx context.Context, pieceID [32]byte) ([]ChainEvent, error) {
