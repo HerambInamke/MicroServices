@@ -59,15 +59,21 @@ export function subscribe(f: () => void) {
   };
 }
 
-async function send(method: string, path: string, body: unknown, token?: string) {
+type Reply<T = any> = { data: T; meta: any };
+
+async function request(method: string, path: string, body: unknown, token?: string): Promise<Reply> {
   const headers: Record<string, string> = {};
   if (token) headers.authorization = `Bearer ${token}`;
-  if (body !== undefined) headers['content-type'] = 'application/json';
-  const res = await fetch('/api/v1' + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  // FormData (uploads) goes as is: the browser sets the multipart boundary.
+  const form = body instanceof FormData;
+  if (body !== undefined && !form) headers['content-type'] = 'application/json';
+  const res = await fetch('/api/v1' + path, { method, headers, body: form ? body : body === undefined ? undefined : JSON.stringify(body) });
   const json = await res.json().catch(() => ({}));
   if (!res.ok) throw new ApiError(res.status, json.error?.code ?? 'HTTP_ERROR', json.error?.message ?? res.statusText);
-  return json.data;
+  return { data: json.data, meta: json.meta ?? {} };
 }
+
+const send = async (method: string, path: string, body: unknown, token?: string) => (await request(method, path, body, token)).data;
 
 // Refresh tokens rotate (the old one is revoked), so parallel 401s must share one refresh.
 let refreshing: Promise<Session | null> | null = null;
@@ -89,16 +95,27 @@ function refresh(s: Session): Promise<Session | null> {
   return refreshing;
 }
 
-export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
+// Like api(), plus the envelope's meta (paging).
+export async function apiFull<T>(method: string, path: string, body?: unknown): Promise<Reply<T>> {
   const s = getSession();
   try {
-    return await send(method, path, body, s?.accessToken);
+    return await request(method, path, body, s?.accessToken);
   } catch (err) {
     if (!(err instanceof ApiError && err.status === 401 && s)) throw err;
     const next = newerThan(s) ?? (await refresh(s));
     if (!next) throw err;
-    return send(method, path, body, next.accessToken);
+    return request(method, path, body, next.accessToken);
   }
+}
+
+export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
+  return (await apiFull<T>(method, path, body)).data;
+}
+
+export async function uploadImage(file: File) {
+  const form = new FormData();
+  form.append('file', file);
+  return api<{ id: string; url: string }>('POST', '/media/upload', form);
 }
 
 export async function login(email: string, password: string) {
