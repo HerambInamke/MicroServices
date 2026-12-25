@@ -1,4 +1,39 @@
+{
+	# Browsers pass the access token of a WebSocket in the query string, and proxy errors log the request URI.
+	log {
+		format filter {
+			wrap json
+			fields {
+				request>uri query {
+					replace access_token REDACTED
+				}
+			}
+		}
+	}
+}
+
 # TLS for $DOMAIN via automatic HTTPS. reverse_proxy passes WebSocket upgrades (/api/v1/ws/) through as-is.
 {$DOMAIN} {
-	reverse_proxy api-gateway:3000
+	encode zstd gzip
+
+	# defer: set after the upstream's own headers, so a service that already sends one does not duplicate it.
+	header {
+		defer
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options nosniff
+		Referrer-Policy strict-origin-when-cross-origin
+		# Razorpay Checkout loads a script, opens an iframe and calls its own API. wss is spelled out because older
+		# Safari does not match it with 'self'.
+		Content-Security-Policy "default-src 'self'; script-src 'self' https://checkout.razorpay.com; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.razorpay.com; font-src 'self' data:; connect-src 'self' wss://{$DOMAIN} https://api.razorpay.com https://*.razorpay.com; frame-src https://checkout.razorpay.com https://api.razorpay.com https://*.razorpay.com; object-src 'none'; base-uri 'self'; form-action 'self' https://*.razorpay.com; frame-ancestors 'none'"
+	}
+
+	# Straight to the gateway: with TRUST_PROXY=1 it trusts exactly one hop, and Caddy replaces any X-Forwarded-For
+	# the client sent.
+	handle /api/* {
+		reverse_proxy api-gateway:3000
+	}
+
+	handle {
+		reverse_proxy web:80
+	}
 }

@@ -4,10 +4,18 @@
 # Compose merges `ports` lists, so `!reset []` (Compose >= 2.24) is needed to drop the dev mappings.
 # Secrets have no defaults here: compose refuses to start until they are set in .env.
 
+x-prod: &prod
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
 services:
   caddy:
+    <<: *prod
     image: caddy:2.8-alpine
-    restart: unless-stopped
     environment:
       DOMAIN: ${DOMAIN:?set DOMAIN to the public hostname, e.g. provenance.example.com}
     ports:
@@ -20,16 +28,30 @@ services:
       - caddy_config:/config
     depends_on:
       - api-gateway
+      - web
     networks:
       - provenance_net
 
-  zookeeper:
+  web:
+    <<: *prod
     ports: !reset []
+
+  # Kafka and ZooKeeper must persist together: Kafka refuses to start on data from another cluster id.
+  zookeeper:
+    <<: *prod
+    ports: !reset []
+    volumes:
+      - zookeeper_data:/var/lib/zookeeper/data
+      - zookeeper_log:/var/lib/zookeeper/log
 
   kafka:
+    <<: *prod
     ports: !reset []
+    volumes:
+      - kafka_data:/var/lib/kafka/data
 
   postgres:
+    <<: *prod
     ports: !reset []
     environment:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
@@ -37,6 +59,9 @@ services:
       - postgres_data:/var/lib/postgresql/data
 
   mongodb:
+    <<: *prod
+    # Its cache defaults to half of the memory it sees, i.e. the whole host without a limit.
+    mem_limit: 2g
     ports: !reset []
     environment:
       MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD:?set MONGO_PASSWORD in .env}
@@ -44,16 +69,30 @@ services:
       - mongo_data:/data/db
 
   minio:
+    <<: *prod
     ports: !reset []
     environment:
       MINIO_ROOT_PASSWORD: ${MINIO_PASSWORD:?set MINIO_PASSWORD in .env}
     volumes:
       - minio_data:/data
 
+  # Private chain, used only when .env points CHAIN_RPC_URL at it. The volume keeps it in step with immudb: without
+  # it a recreated container starts an empty chain and every existing piece fails verification.
   anvil:
+    <<: *prod
     ports: !reset []
+    volumes:
+      - anvil_data:/home/foundry
+
+  # No default chain here: a private one or a public one must be chosen in .env.
+  contract-deploy:
+    environment:
+      CHAIN_RPC_URL: ${CHAIN_RPC_URL:?set CHAIN_RPC_URL, see Provenance chain in .env.example}
+      RELAYER_KEY: ${RELAYER_KEY:?set RELAYER_KEY, see Provenance chain in .env.example}
+      CONTRACT_ADDRESS: ${CONTRACT_ADDRESS:?set CONTRACT_ADDRESS, see Provenance chain in .env.example}
 
   immudb:
+    <<: *prod
     ports: !reset []
     environment:
       # Applied when immudb initialises its data; FORCE also resets it on existing data at every start.
@@ -63,24 +102,31 @@ services:
       - immudb_data:/var/lib/immudb
 
   clickhouse:
+    <<: *prod
+    # It allows itself 90% of the memory it sees, i.e. of the whole host without a limit.
+    mem_limit: 2g
     environment:
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?set CLICKHOUSE_PASSWORD in .env}
     volumes:
       - clickhouse_data:/var/lib/clickhouse
 
   redis:
+    <<: *prod
     volumes:
       - redis_data:/data
 
   elasticsearch:
+    <<: *prod
     volumes:
       - elasticsearch_data:/usr/share/elasticsearch/data
 
   weaviate:
+    <<: *prod
     volumes:
       - weaviate_data:/var/lib/weaviate
 
   api-gateway:
+    <<: *prod
     ports: !reset []
     environment:
       - JWT_SECRET=${JWT_SECRET:?set JWT_SECRET in .env}
@@ -88,50 +134,82 @@ services:
       - TRUST_PROXY=1
 
   auth-identity:
+    <<: *prod
     environment:
       - DB_URL=postgres://root:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/auth_db?sslmode=disable
       - JWT_SECRET=${JWT_SECRET:?set JWT_SECRET in .env}
+      - ADMIN_EMAIL=${ADMIN_EMAIL:?set ADMIN_EMAIL in .env}
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:?set ADMIN_PASSWORD in .env}
 
   business-profile:
+    <<: *prod
     environment:
       - MONGO_URL=mongodb://root:${MONGO_PASSWORD:?set MONGO_PASSWORD in .env}@mongodb:27017/business_profiles?authSource=admin
 
   wholesale-catalog:
+    <<: *prod
     environment:
       - DB_PASS=${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      # The JVM would otherwise take a quarter of the host's memory.
+      - JAVA_TOOL_OPTIONS=-Xmx512m
 
   order-payment:
+    <<: *prod
     environment:
       - DB_URL=postgresql+psycopg://root:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/order_db
 
   media-upload:
+    <<: *prod
     environment:
       - DB_URL=postgres://root:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/media_db?sslmode=disable
       - MINIO_SECRET_KEY=${MINIO_PASSWORD:?set MINIO_PASSWORD in .env}
 
   provenance-ledger:
+    <<: *prod
     environment:
+      CHAIN_RPC_URL: ${CHAIN_RPC_URL:?set CHAIN_RPC_URL, see Provenance chain in .env.example}
+      RELAYER_KEY: ${RELAYER_KEY:?set RELAYER_KEY, see Provenance chain in .env.example}
+      CONTRACT_ADDRESS: ${CONTRACT_ADDRESS:?set CONTRACT_ADDRESS, see Provenance chain in .env.example}
       IMMUDB_PASSWORD: ${IMMUDB_PASSWORD:?set IMMUDB_PASSWORD in .env}
 
   qr-verification:
+    <<: *prod
     environment:
       - DB_URL=postgres://root:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}@postgres:5432/qr_db?sslmode=disable
       - PUBLIC_BASE_URL=${PUBLIC_BASE_URL:?set PUBLIC_BASE_URL to https://<DOMAIN>}
 
   chat:
+    <<: *prod
     environment:
       - MONGO_URL=mongodb://root:${MONGO_PASSWORD:?set MONGO_PASSWORD in .env}@mongodb:27017/chat?authSource=admin
 
   reviews:
+    <<: *prod
     environment:
       - MONGO_URL=mongodb://root:${MONGO_PASSWORD:?set MONGO_PASSWORD in .env}@mongodb:27017/reviews?authSource=admin
 
   analytics:
+    <<: *prod
     environment:
       - CLICKHOUSE_URL=clickhouse://default:${CLICKHOUSE_PASSWORD:?set CLICKHOUSE_PASSWORD in .env}@clickhouse:8123/default
 
+  search:
+    <<: *prod
+
+  counterfeit-detection:
+    <<: *prod
+
+  inventory-sync:
+    <<: *prod
+
+  notifications:
+    <<: *prod
+
 volumes:
+  zookeeper_data:
+  zookeeper_log:
+  kafka_data:
+  anvil_data:
   postgres_data:
   mongo_data:
   minio_data:
