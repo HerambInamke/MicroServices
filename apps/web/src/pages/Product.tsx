@@ -74,7 +74,7 @@ function Buy({ p }: { p: Full }) {
 
   function order(e: FormEvent) {
     e.preventDefault();
-    if (problem || session?.user.role !== 'retailer') return;
+    if (unsure || problem || session?.user.role !== 'retailer') return; // Enter submits even with no button
     run(async () => {
       try {
         const placed = await api<{ id: string }>('POST', '/orders', { items: [{ productId: Number(p.id), qty }] });

@@ -1,4 +1,4 @@
-import { useEffect, useRef, type ReactNode } from 'react';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import { api } from '../api';
 import { Cloth } from '../Cloth';
@@ -13,9 +13,11 @@ const roleName = (role: string) => ROLE_LABEL[role] ?? role;
 /** Public: anyone holding a tag can check the piece without logging in. */
 export function Verify() {
   const { code } = useParams();
-  const tag = useApi<Resolved>(code ? `/qr/${encodeURIComponent(code)}/resolve` : null);
+  const [tries, setTries] = useState(0);
+  const fresh = tries ? `?try=${tries}` : ''; // a new address drops the old answer, so the page shows it is checking
+  const tag = useApi<Resolved>(code ? `/qr/${encodeURIComponent(code)}/resolve${fresh}` : null);
   const pieceId = tag.data?.pieceId;
-  const check = useApi<Check>(pieceId ? `/pieces/${encodeURIComponent(pieceId)}/verify` : null);
+  const check = useApi<Check>(pieceId ? `/pieces/${encodeURIComponent(pieceId)}/verify${fresh}` : null);
 
   // One scan per visit, however often the page re-renders or checks again.
   const logged = useRef<string>(undefined);
@@ -35,10 +37,7 @@ export function Verify() {
     );
   }
 
-  const again = () => {
-    tag.reload();
-    check.reload();
-  };
+  const again = () => setTries((n) => n + 1);
 
   return (
     <>
