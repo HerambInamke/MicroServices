@@ -9,9 +9,11 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@fontsource-variable/anek-latin": "^5.3.1",
     "react": "19.3.1",
     "react-dom": "19.3.1",
-    "react-router-dom": "7.18.5"
+    "react-router-dom": "7.18.5",
+    "viem": "^2.58.15"
   },
   "devDependencies": {
     "@types/react": "19.3.0",

@@ -1,0 +1,69 @@
+/* Custody pages: pieces, signing key, tags, design check. */
+.cust-lists { display: grid; gap: 2.5rem; }
+.cust-lists section { display: grid; gap: 0.75rem; justify-items: start; }
+.cust-lists .empty { width: 100%; }
+.cust-waiting { background: var(--wait-bg); border-radius: 10px; padding: 1.25rem; }
+.cust-list { width: 100%; }
+.cust-list > li { border-top: 1px solid var(--line); }
+.cust-waiting .cust-what .muted { color: var(--ink); }
+.cust-list a { display: flex; align-items: center; gap: 1rem; padding: 0.7rem 0; color: inherit; text-decoration: none; }
+.cust-list a:hover b { text-decoration: underline; text-underline-offset: 0.18em; }
+.cust-thumb { flex: none; width: 3.25rem; aspect-ratio: 1; overflow: hidden; border-radius: 4px; }
+.cust-thumb > * { width: 100%; height: 100%; display: block; }
+.cust-what { display: grid; min-width: 0; overflow-wrap: anywhere; }
+.cust-more { width: 100%; }
+.cust-more > summary { cursor: pointer; min-height: 2.75rem; padding-block: 0.6rem; color: var(--rani); font-weight: 600; }
+.cust-more > .stack { padding-block: 0.5rem; max-width: 40rem; }
+
+.cust-form { max-width: 40rem; gap: 1.6rem; }
+.cust-picks { background: var(--paper); border: 1px solid var(--line); border-radius: 6px; overflow: hidden; }
+.cust-picks > li + li { border-top: 1px solid var(--line); }
+.cust-picks button { width: 100%; justify-content: start; gap: 0.9rem; padding: 0.55rem 0.8rem; border-radius: 0; background: none; color: var(--ink); text-align: left; font-weight: 400; }
+.cust-picks button:hover { background: var(--mayil-mist); }
+.cust-picks button:focus-visible { outline-offset: -3px; }
+.cust-chosen { display: flex; align-items: center; gap: 0.9rem; color: var(--ink); text-decoration: none; }
+.cust-chosen button { margin-left: auto; }
+
+.cust-key, .cust-check { display: grid; gap: 2rem 3rem; align-items: start; }
+.cust-facts { display: grid; gap: 0.6rem; margin: 0; padding-left: 1.1rem; }
+.cust-file { position: relative; }
+.cust-file:has(:focus-visible) { outline: 3px solid var(--rani); outline-offset: 2px; }
+.cust-off { opacity: 0.55; cursor: default; }
+.cust-designs { display: grid; gap: 1.5rem 1rem; grid-template-columns: repeat(auto-fill, minmax(min(100%, 9.5rem), 1fr)); }
+.cust-designs > li { display: grid; gap: 0.25rem; align-content: start; overflow-wrap: anywhere; }
+
+.cust-gap { margin-bottom: 1.5rem; }
+.cust-piece { display: grid; gap: 2rem; align-items: start; }
+.cust-piece > * { min-width: 0; }
+/* The cloth's bands are equal in height, so the entries are too: each one sits beside its own band. */
+.cust-record { display: grid; grid-template-columns: clamp(5.5rem, 34%, 22rem) 1fr; border-radius: 10px; overflow: hidden; background: var(--paper); }
+.cust-cloth { position: relative; background: var(--mayil); }
+.cust-entries { display: grid; grid-auto-rows: 1fr; min-width: 0; }
+.cust-entries > li { min-height: 8.5rem; padding: 1rem 1.25rem; display: grid; align-content: center; gap: 0.2rem; overflow-wrap: anywhere; }
+.cust-entries > li + li { border-top: 1px solid var(--line); }
+.cust-broken { color: var(--bad); font-weight: 600; }
+.cust-text { white-space: pre-line; overflow-wrap: anywhere; }
+.cust-tech, .cust-tech > div { display: grid; gap: 0.2rem; }
+.cust-tech dt { font-weight: 600; margin-top: 0.6rem; }
+
+.cust-tag, .cust-label { justify-items: center; gap: 0.35rem; text-align: center; overflow-wrap: anywhere; }
+.cust-tag { display: grid; width: 15rem; max-width: 100%; padding: 1rem; border: 1px solid var(--line); border-radius: 6px; font-size: 0.9rem; line-height: 1.3; }
+.cust-tag img { width: 100%; }
+.cust-label { display: none; }
+
+@media (min-width: 860px) {
+  .cust-key { grid-template-columns: 3fr 2fr; }
+  .cust-check { grid-template-columns: 20rem 1fr; }
+  .cust-piece:not(.cust-public) { grid-template-columns: minmax(19rem, 2fr) minmax(0, 3fr); }
+  .cust-public { max-width: 56rem; }
+}
+
+/* One label per page. A named page, so other pages' printing keeps its own size. */
+@page cust-label { size: 62mm 90mm; margin: 4mm; }
+@media print {
+  main:has(> .cust-label) { padding: 0; min-height: 0; }
+  main:has(> .cust-label) > :not(.cust-label) { display: none; }
+  .cust-label { display: grid; page: cust-label; break-inside: avoid; color: #000; font-size: 8.5pt; line-height: 1.25; }
+  .cust-label img { width: 48mm; height: 48mm; }
+  .cust-label b { font-size: 10pt; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; }
+}

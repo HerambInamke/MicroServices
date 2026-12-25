@@ -59,15 +59,21 @@ export function subscribe(f: () => void) {
   };
 }
 
-async function send(method: string, path: string, body: unknown, token?: string) {
+type Reply<T = any> = { data: T; meta: any };
+
+async function request(method: string, path: string, body: unknown, token?: string): Promise<Reply> {
   const headers: Record<string, string> = {};
   if (token) headers.authorization = `Bearer ${token}`;
-  if (body !== undefined) headers['content-type'] = 'application/json';
-  const res = await fetch('/api/v1' + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+  // FormData (uploads) goes as is: the browser sets the multipart boundary.
+  const form = body instanceof FormData;
+  if (body !== undefined && !form) headers['content-type'] = 'application/json';
+  const res = await fetch('/api/v1' + path, { method, headers, body: form ? body : body === undefined ? undefined : JSON.stringify(body) });
   const json = await res.json().catch(() => ({}));
   if (!res.ok) throw new ApiError(res.status, json.error?.code ?? 'HTTP_ERROR', json.error?.message ?? res.statusText);
-  return json.data;
+  return { data: json.data, meta: json.meta ?? {} };
 }
+
+const send = async (method: string, path: string, body: unknown, token?: string) => (await request(method, path, body, token)).data;
 
 // Refresh tokens rotate (the old one is revoked), so parallel 401s must share one refresh.
 let refreshing: Promise<Session | null> | null = null;
@@ -77,11 +83,25 @@ function refresh(s: Session): Promise<Session | null> {
     .then(
       (t: Tokens) => {
         const next = { ...s, ...t };
-        setSession(next);
-        return next;
+        const now = stored();
+        if (now?.refreshToken === s.refreshToken) {
+          setSession(next);
+          return next;
+        }
+        // Another tab logged out or changed account meanwhile: that wins, and the new pair must not stay valid.
+        send('POST', '/auth/logout', { refreshToken: next.refreshToken }, next.accessToken).catch(() => {});
+        setSession(now);
+        return now;
       },
-      // Lost a race with another tab that rotated the same refresh token: use its session, else log out.
-      () => newerThan(s) ?? (setSession(null), null),
+      (err) => {
+        // Lost a race with another tab that rotated the same refresh token: use its session.
+        const other = newerThan(s);
+        if (other) return other;
+        // Log out only when the token was refused; offline or an overloaded server must not end the session.
+        if (!(err instanceof ApiError && err.status === 401)) throw err;
+        setSession(null);
+        return null;
+      },
     )
     .finally(() => {
       refreshing = null;
@@ -89,16 +109,28 @@ function refresh(s: Session): Promise<Session | null> {
   return refreshing;
 }
 
-export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
+// Like api(), plus the envelope's meta (paging).
+export async function apiFull<T>(method: string, path: string, body?: unknown): Promise<Reply<T>> {
   const s = getSession();
   try {
-    return await send(method, path, body, s?.accessToken);
+    return await request(method, path, body, s?.accessToken);
   } catch (err) {
     if (!(err instanceof ApiError && err.status === 401 && s)) throw err;
     const next = newerThan(s) ?? (await refresh(s));
-    if (!next) throw err;
-    return send(method, path, body, next.accessToken);
+    // Logged out, or another account in another tab: reads go on as that visitor, a write must not be sent for them.
+    if (method !== 'GET' && next?.user.id !== s.user.id) throw err;
+    return request(method, path, body, next?.accessToken);
   }
+}
+
+export async function api<T>(method: string, path: string, body?: unknown): Promise<T> {
+  return (await apiFull<T>(method, path, body)).data;
+}
+
+export async function uploadImage(file: File) {
+  const form = new FormData();
+  form.append('file', file);
+  return api<{ id: string; url: string }>('POST', '/media/upload', form);
 }
 
 export async function login(email: string, password: string) {
@@ -114,12 +146,76 @@ export async function signup(email: string, password: string, role: string) {
 
 export async function logout() {
   const s = getSession();
+  if (!s) return;
+  // An expired access token would be refused and leave the refresh token valid, so renew first.
+  const live = expired(s) ? await refresh(s).catch(() => s) : s;
   setSession(null);
-  if (s) await send('POST', '/auth/logout', { refreshToken: s.refreshToken }, s.accessToken).catch(() => {});
+  if (live) await send('POST', '/auth/logout', { refreshToken: live.refreshToken }, live.accessToken).catch(() => {});
 }
 
-// WebSockets cannot send headers, so the gateway takes the token from ?access_token=.
-export function socket(path: string) {
-  const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  return new WebSocket(`${proto}://${location.host}/api/v1/ws${path}?access_token=${getSession()?.accessToken ?? ''}`);
+function expired(s: Session) {
+  try {
+    const payload = s.accessToken.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+    return JSON.parse(atob(payload)).exp * 1000 < Date.now() + 5000;
+  } catch {
+    return false;
+  }
+}
+
+type OnFrame = (frame?: any) => void;
+const channels = new Map<string, { subs: Set<OnFrame>; stop: () => void }>();
+
+// Receives frames from /ws<path> until the returned function is called. Listeners of one path share one socket (the
+// services cap sockets per user). onMessage(undefined) means "re-read": the socket just opened, or poke() was called.
+export function listen(path: string, onMessage: OnFrame) {
+  let c = channels.get(path);
+  if (!c) {
+    const subs = new Set<OnFrame>();
+    c = { subs, stop: connectTo(path, (frame) => subs.forEach((f) => f(frame))) };
+    channels.set(path, c);
+  }
+  const channel = c;
+  channel.subs.add(onMessage);
+  return () => {
+    channel.subs.delete(onMessage);
+    if (channel.subs.size) return;
+    channel.stop();
+    if (channels.get(path) === channel) channels.delete(path);
+  };
+}
+
+// Tells this tab's other listeners of `path` that its data changed here.
+export const poke = (path: string) => channels.get(path)?.subs.forEach((f) => f());
+
+// The gateway closes a socket when its token expires, so this reconnects with a fresh one.
+function connectTo(path: string, onMessage: OnFrame) {
+  let ws: WebSocket | undefined;
+  let timer: ReturnType<typeof setTimeout>;
+  let stopped = false;
+  let tries = 0;
+  async function connect() {
+    let s = getSession();
+    if (s && expired(s)) s = await refresh(s).catch(() => s);
+    if (stopped || !s) return;
+    // WebSockets cannot send headers, so the gateway takes the token from ?access_token=.
+    const proto = location.protocol === 'https:' ? 'wss' : 'ws';
+    ws = new WebSocket(`${proto}://${location.host}/api/v1/ws${path}?access_token=${s.accessToken}`);
+    let opened = false;
+    ws.onopen = () => {
+      opened = true;
+      onMessage();
+    };
+    ws.onmessage = (e) => onMessage(JSON.parse(e.data));
+    ws.onclose = () => {
+      if (stopped) return;
+      tries = opened ? 0 : tries + 1;
+      timer = setTimeout(connect, Math.min(30_000, 1000 * 2 ** tries));
+    };
+  }
+  connect();
+  return () => {
+    stopped = true;
+    clearTimeout(timer);
+    ws?.close();
+  };
 }
