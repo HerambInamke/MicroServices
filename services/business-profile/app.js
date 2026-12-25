@@ -2,7 +2,9 @@ const express = require('express');
 const mongoose = require('mongoose');
 const { Profile, BUSINESS_TYPES, view } = require('./models');
 
-const EDITABLE = ['businessName', 'gstNumber', 'businessType', 'images'];
+const EDITABLE = ['businessName', 'gstNumber', 'images'];
+const MAX_PAGE = 1_000_000; // MongoDB refuses a skip beyond 64 bits
+const MAX_SEARCH = 100;
 
 const ok = (res, status, data, meta = {}) => res.status(status).json({ data, error: null, meta });
 const fail = (res, status, code, message) => res.status(status).json({ data: null, error: { code, message }, meta: {} });
@@ -10,6 +12,9 @@ const fail = (res, status, code, message) => res.status(status).json({ data: nul
 function pick(body, keys) {
   return Object.fromEntries(keys.filter((k) => body[k] !== undefined).map((k) => [k, body[k]]));
 }
+
+// businessType is the verified role, never what the client sends: the directory shows buyers who is a wholesaler.
+const editable = (req) => ({ ...pick(req.body, EDITABLE), ...(BUSINESS_TYPES.includes(req.user.role) && { businessType: req.user.role }) });
 
 // Identity headers are set by the gateway after it verifies the JWT.
 function requireUser(req, res, next) {
@@ -27,7 +32,7 @@ function requireOwner(req, res, next) {
 function parsePaging(query) {
   const page = query.page === undefined ? 1 : Number(query.page);
   const limit = query.limit === undefined ? 20 : Number(query.limit);
-  if (!Number.isInteger(page) || page < 1 || !Number.isInteger(limit) || limit < 1 || limit > 100) return null;
+  if (!Number.isInteger(page) || page < 1 || page > MAX_PAGE || !Number.isInteger(limit) || limit < 1 || limit > 100) return null;
   return { page, limit };
 }
 
@@ -46,18 +51,19 @@ function createApp() {
   });
 
   app.post('/profiles', requireUser, wrap(async (req, res) => {
-    const fields = pick(req.body, EDITABLE);
-    if (!fields.businessType && BUSINESS_TYPES.includes(req.user.role)) fields.businessType = req.user.role;
-    const profile = await Profile.create({ ...fields, userId: req.user.id });
+    const profile = await Profile.create({ ...editable(req), userId: req.user.id });
     ok(res, 201, view(profile));
   }));
 
   app.get('/profiles', wrap(async (req, res) => {
     const paging = parsePaging(req.query);
-    if (!paging) return fail(res, 400, 'INVALID_PAGING', 'page must be >= 1 and limit between 1 and 100');
+    if (!paging) return fail(res, 400, 'INVALID_PAGING', 'page must be 1 to 1000000 and limit between 1 and 100');
     const filter = {};
     if (typeof req.query.businessType === 'string') filter.businessType = req.query.businessType;
     if (typeof req.query.q === 'string' && req.query.q.trim()) {
+      if (req.query.q.length > MAX_SEARCH || req.query.q.includes('\0')) {
+        return fail(res, 400, 'VALIDATION_ERROR', `q must be at most ${MAX_SEARCH} characters of text`);
+      }
       filter.businessName = { $regex: escapeRegex(req.query.q.trim()), $options: 'i' };
     }
     const [items, total] = await Promise.all([
@@ -76,7 +82,7 @@ function createApp() {
   app.patch('/profiles/:userId', requireUser, requireOwner, wrap(async (req, res) => {
     const profile = await Profile.findOneAndUpdate(
       { userId: req.params.userId },
-      { $set: pick(req.body, EDITABLE) },
+      { $set: editable(req) },
       { new: true, runValidators: true },
     );
     if (!profile) return fail(res, 404, 'PROFILE_NOT_FOUND', 'profile not found');
@@ -99,6 +105,8 @@ function createApp() {
     if (err instanceof mongoose.Error.ValidationError || err instanceof mongoose.Error.CastError) {
       return fail(res, 400, 'VALIDATION_ERROR', err.message);
     }
+    // Express and its body parser mark what the client got wrong: too large, bad encoding, undecodable path.
+    if (err.status >= 400 && err.status < 500) return fail(res, err.status, 'BAD_REQUEST', 'request could not be read');
     if (err.code === 11000) return fail(res, 409, 'PROFILE_EXISTS', 'this user already has a profile');
     console.error(err);
     fail(res, 500, 'INTERNAL', 'something went wrong');

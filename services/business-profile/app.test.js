@@ -58,7 +58,9 @@ test('validation errors', async () => {
   const cases = [
     { businessName: 'X', gstNumber: 'NOTAGST' },
     { gstNumber: GST },
-    { businessName: 'X', businessType: 'pirate' },
+    { businessName: 'X', images: ['javascript:alert(1)'] },
+    { businessName: 'X', images: ['//elsewhere.example/a.png'] },
+    { businessName: { $ne: 'X' } },
   ];
   for (const body of cases) {
     const r = await call('POST', '/profiles', { user: 'u-bad', role: 'retailer', body });
@@ -68,6 +70,46 @@ test('validation errors', async () => {
   const r = await call('POST', '/profiles', { user: 'u-bad', body: '{not json' });
   assert.equal(r.status, 400);
   assert.equal(r.body.error.code, 'INVALID_BODY');
+});
+
+test('businessType is always the verified role', async () => {
+  let r = await call('POST', '/profiles', { user: 'u-role', role: 'retailer', body: { businessName: 'Role Co', businessType: 'wholesaler' } });
+  assert.equal(r.status, 201);
+  assert.equal(r.body.data.businessType, 'retailer');
+  r = await call('PATCH', '/profiles/u-role', { user: 'u-role', role: 'retailer', body: { businessType: 'weaver' } });
+  assert.equal(r.status, 200);
+  assert.equal(r.body.data.businessType, 'retailer');
+});
+
+test('images and documents must be web addresses or uploaded media', async () => {
+  const user = 'u-links';
+  await call('POST', '/profiles', { user, body: { businessName: 'Links Co' } });
+  const good = ['https://example.com/a.png', '/api/v1/media/3f2c-9a/content'];
+  let r = await call('PATCH', `/profiles/${user}`, { user, body: { images: good } });
+  assert.equal(r.status, 200, JSON.stringify(r.body));
+  assert.deepEqual(r.body.data.images, good);
+  const cert = (documentUrl) => call('POST', `/profiles/${user}/certifications`, { user, body: { name: 'Silk Mark', documentUrl } });
+  for (const url of good) assert.equal((await cert(url)).status, 201, url);
+  for (const url of ['javascript:alert(1)', 'data:text/html,x', '//elsewhere.example', '/api/v1/media/../auth/content', 'x\nhttps://a.example']) {
+    assert.equal((await call('PATCH', `/profiles/${user}`, { user, body: { images: [good[0], url] } })).status, 400, url);
+    assert.equal((await cert(url)).status, 400, url);
+  }
+  assert.equal((await call('PATCH', `/profiles/${user}`, { user, body: { images: null } })).status, 400);
+
+  for (let i = 2; i < 50; i++) assert.equal((await cert(good[0])).status, 201);
+  assert.equal((await cert(good[0])).status, 400); // the 51st
+});
+
+test('unreadable requests are the client\'s error, not a 500', async () => {
+  for (const [path, opts, status] of [
+    ['/profiles/%E0%A4%A', {}, 400],
+    ['/profiles?page=1e300', {}, 400],
+    ['/profiles?q=%00', {}, 400],
+    [`/profiles?q=${'x'.repeat(101)}`, {}, 400],
+    ['/profiles?businessType[$ne]=x&q[$ne]=y', {}, 200], // operators are ignored, not run
+  ]) assert.equal((await call('GET', path, opts)).status, status, path);
+  const r = await call('POST', '/profiles', { user: 'u-big', body: { businessName: 'x'.repeat(200_000) } });
+  assert.equal(r.status, 413);
 });
 
 test('only the owner can update or add certifications', async () => {
