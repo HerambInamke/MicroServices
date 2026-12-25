@@ -4,7 +4,9 @@ Go · port **8081** · Postgres `auth_db`.
 
 Accounts, roles, JWTs and wallet linking. Roles: `weaver`, `dye-house`, `wholesaler`, `retailer`, `admin`.
 Passwords are bcrypt-hashed. Access tokens are short-lived HS256 JWTs. Refresh tokens are tracked by id in
-Postgres and revoked when used (rotation) or on logout. An admin is seeded from `ADMIN_EMAIL` / `ADMIN_PASSWORD` on start.
+Postgres, revoked when used (rotation) or on logout, and deleted after they expire. Emails are stored in lowercase and
+matched in any letter case; mixed-case accounts from before that keep working. A role change reaches the user's access
+token at its next refresh, at most 15 minutes later; changing roles itself checks the caller's current role. An admin is seeded from `ADMIN_EMAIL` / `ADMIN_PASSWORD` on start.
 
 ## Endpoints
 
@@ -20,12 +22,12 @@ Postgres and revoked when used (rotation) or on logout. An admin is seeded from 
 Linking proves ownership: the wallet must `personal_sign` the challenge message (valid 5 minutes, bound to the
 caller and the address by an HMAC from `JWT_SECRET`). Nothing is stored for a challenge; reusing one before it
 expires only re-links the same wallet to the same user.
-| `GET /users/:id` → `{id, role, walletAddress}` | any logged-in user; used by other services, no email or phone |
+| `GET /users/:id` → `{id, role, walletAddress}` | other services only (chat, provenance-ledger), with the caller's identity; the gateway does not route it. No email or phone |
 | `PATCH /users/:id/role` | admin |
 
 ## Configuration
 
-`DB_URL` (Postgres), `JWT_SECRET` (must equal the gateway's), `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `PORT`.
+`DB_URL` (Postgres), `JWT_SECRET` (must equal the gateway's; under 32 characters logs a warning), `ADMIN_EMAIL`, `ADMIN_PASSWORD`, `PORT`.
 SQL migrations in `migrations/` run on start.
 
 ## Tests

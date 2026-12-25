@@ -32,7 +32,7 @@ func newFake() *fakeStore {
 
 func (f *fakeStore) CreateUser(_ context.Context, u User) (User, error) {
 	for _, e := range f.users {
-		if e.Email == u.Email || (u.Phone != "" && e.Phone == u.Phone) {
+		if strings.EqualFold(e.Email, u.Email) || (u.Phone != "" && e.Phone == u.Phone) {
 			return User{}, ErrDuplicate
 		}
 	}
@@ -43,7 +43,7 @@ func (f *fakeStore) CreateUser(_ context.Context, u User) (User, error) {
 
 func (f *fakeStore) FindUser(_ context.Context, email, phone string) (User, error) {
 	for _, u := range f.users {
-		if (email != "" && u.Email == email) || (email == "" && u.Phone == phone) {
+		if (email != "" && strings.EqualFold(u.Email, email)) || (email == "" && u.Phone == phone) {
 			return u, nil
 		}
 	}
@@ -222,6 +222,42 @@ func TestLogin(t *testing.T) {
 	}
 }
 
+func TestEmailCaseIsIgnored(t *testing.T) {
+	s := newServer()
+	code, out := post(t, s, "/auth/signup", `{"email":"A@B.com","password":"password123","role":"retailer"}`)
+	if code != 201 || data(out)["email"] != "a@b.com" {
+		t.Fatalf("signup: %d %v", code, out)
+	}
+	if code, _ := post(t, s, "/auth/signup", validSignup); code != 409 {
+		t.Fatalf("same email in another case: %d", code)
+	}
+	if code, _ := post(t, s, "/auth/login", `{"email":"a@B.com","password":"password123"}`); code != 200 {
+		t.Fatalf("login in another case: %d", code)
+	}
+}
+
+func TestLoginTimingDoesNotRevealAccounts(t *testing.T) {
+	s := newServer()
+	post(t, s, "/auth/signup", validSignup)
+	fastest := func(body string) time.Duration {
+		best := time.Hour
+		for i := 0; i < 3; i++ {
+			start := time.Now()
+			post(t, s, "/auth/login", body)
+			if d := time.Since(start); d < best {
+				best = d
+			}
+		}
+		return best
+	}
+	known := fastest(`{"email":"a@b.com","password":"wrong-password"}`)
+	unknown := fastest(`{"email":"nobody@b.com","password":"wrong-password"}`)
+	// bcrypt is tens of milliseconds, everything else well under one: a wide margin still catches skipping it.
+	if unknown < known/4 {
+		t.Fatalf("unknown account answered in %v, known in %v", unknown, known)
+	}
+}
+
 func TestRefreshRotatesAndRevokes(t *testing.T) {
 	s := newServer()
 	tokens := login(t, s)
@@ -382,6 +418,9 @@ func TestWallet(t *testing.T) {
 func TestUsersAndRoles(t *testing.T) {
 	s := newServer()
 	login(t, s)
+	users := s.store.(*fakeStore).users
+	users["boss"] = User{ID: "boss", Role: "admin"}
+	users["demoted"] = User{ID: "demoted", Role: "retailer"}
 
 	code, out := call(t, s, "GET", "/users/id-a@b.com", "x:retailer", "")
 	if code != 200 || data(out)["role"] != "wholesaler" || data(out)["email"] != nil {
@@ -392,6 +431,10 @@ func TestUsersAndRoles(t *testing.T) {
 	}
 	if code, _ := call(t, s, "PATCH", "/users/id-a@b.com/role", userA, `{"role":"admin"}`); code != 403 {
 		t.Fatalf("non-admin role change: %d", code)
+	}
+	// The token still says admin, the account no longer does.
+	if code, _ := call(t, s, "PATCH", "/users/demoted/role", "demoted:admin", `{"role":"admin"}`); code != 403 {
+		t.Fatalf("demoted admin role change: %d", code)
 	}
 	if code, _ := call(t, s, "PATCH", "/users/id-a@b.com/role", "boss:admin", `{"role":"emperor"}`); code != 400 {
 		t.Fatalf("invalid role: %d", code)

@@ -18,6 +18,9 @@ var signupRoles = map[string]bool{"weaver": true, "dye-house": true, "wholesaler
 
 var walletRe = regexp.MustCompile(`^0x[0-9a-fA-F]{40}$`)
 
+// dummyHash is compared against when a login names no account, so both cases cost one bcrypt.
+var dummyHash, _ = bcrypt.GenerateFromPassword([]byte("no such account"), bcrypt.DefaultCost)
+
 type Server struct {
 	store  Store
 	secret []byte
@@ -111,7 +114,7 @@ func (s *Server) signup(w http.ResponseWriter, r *http.Request) {
 		internal(w)
 		return
 	}
-	u, err := s.store.CreateUser(r.Context(), User{Email: req.Email, Phone: req.Phone, PasswordHash: string(hash), Role: req.Role})
+	u, err := s.store.CreateUser(r.Context(), User{Email: strings.ToLower(req.Email), Phone: req.Phone, PasswordHash: string(hash), Role: req.Role})
 	if errors.Is(err, ErrDuplicate) {
 		fail(w, http.StatusConflict, "USER_EXISTS", "email or phone already registered")
 		return
@@ -158,8 +161,12 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) {
 		internal(w)
 		return
 	}
-	// Same response for unknown user and wrong password, so accounts can't be enumerated.
-	if err != nil || bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.Password)) != nil {
+	// Same response and same work for unknown user and wrong password, so login doesn't reveal which accounts exist.
+	hash := dummyHash
+	if err == nil {
+		hash = []byte(u.PasswordHash)
+	}
+	if bcrypt.CompareHashAndPassword(hash, []byte(req.Password)) != nil || err != nil {
 		fail(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "invalid email/phone or password")
 		return
 	}
@@ -305,12 +312,22 @@ func (s *Server) getUser(w http.ResponseWriter, r *http.Request, _ identity) {
 		internal(w)
 		return
 	}
-	// Public-ish lookup for other services: no email or phone.
+	// Lookup for other services (the gateway does not route it): no email or phone.
 	respond(w, http.StatusOK, map[string]string{"id": u.ID, "role": u.Role, "walletAddress": u.WalletAddress}, "", "")
 }
 
 func (s *Server) setRole(w http.ResponseWriter, r *http.Request, id identity) {
 	if id.role != "admin" {
+		fail(w, http.StatusForbidden, "FORBIDDEN", "only admins can change roles")
+		return
+	}
+	// The token's role can be 15 minutes old; a demoted admin must not promote themselves back.
+	caller, err := s.store.GetUser(r.Context(), id.userID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		internal(w)
+		return
+	}
+	if caller.Role != "admin" {
 		fail(w, http.StatusForbidden, "FORBIDDEN", "only admins can change roles")
 		return
 	}
