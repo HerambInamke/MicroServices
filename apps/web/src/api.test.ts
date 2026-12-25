@@ -152,3 +152,23 @@ test('logout with an expired access token renews first so the refresh token is r
   expect(calls.map((c) => c.path)).toEqual(['/auth/refresh', '/auth/logout']);
   expect(calls[1]).toMatchObject({ auth: 'Bearer a2', body: { refreshToken: 'r2' } });
 });
+
+test('listeners of one path share a socket, and poke reaches them all', async () => {
+  const mod = await loggedIn();
+  const opened: any[] = [];
+  vi.stubGlobal('location', { protocol: 'http:', host: 'x' });
+  vi.stubGlobal('WebSocket', class { close = vi.fn(); constructor() { opened.push(this); } });
+  const [a, b] = [vi.fn(), vi.fn()];
+  const stopA = mod.listen('/notifications', a);
+  const stopB = mod.listen('/notifications', b);
+  await Promise.resolve();
+  expect(opened).toHaveLength(1);
+  opened[0].onmessage({ data: '{"id":1}' });
+  expect(a).toHaveBeenCalledWith({ id: 1 });
+  mod.poke('/notifications');
+  expect(b).toHaveBeenCalledTimes(2);
+  stopA();
+  expect(opened[0].close).not.toHaveBeenCalled();
+  stopB();
+  expect(opened[0].close).toHaveBeenCalled();
+});
