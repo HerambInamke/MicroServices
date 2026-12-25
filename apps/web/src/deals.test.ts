@@ -23,7 +23,8 @@ test('merge applies an answer, and a late stale read does not undo it', () => {
 });
 
 test('notifications show no raw id and link to what they are about', () => {
-  expect(plain({ body: 'Order 9f-1 was paid: 4500.50 INR', refId: '9f-1' })).toBe('Your order was paid: ₹4,500.50');
+  expect(plain({ body: 'Order 9f-1 was paid: 4500.50 INR', refId: '9f-1' })).toBe('The order was paid: ₹4,500.50');
+  expect(plain({ body: 'Order 9f-1 placed for 132000.00 INR', refId: '9f-1' })).toBe('A shop placed an order for ₹1,32,000');
   expect(plain({ body: 'Piece p1 was accepted by the next owner', refId: 'p1' })).toBe('A piece was accepted by the next owner');
   expect(refLink({ refType: 'thread', refId: 't1' })).toBe('/chat/t1');
   expect(refLink({ refType: 'other', refId: 'x' })).toBeNull();

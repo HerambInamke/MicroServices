@@ -281,7 +281,7 @@ function NewOffer({ sellerId, submit }: { sellerId: string; submit: (t: Terms) =
   const product = products.find((p) => String(p.id) === chosen);
 
   if (error) return <ErrorNote retry={reload}>The sarees did not load. Check your connection.</ErrorNote>;
-  if (!products.length) return data ? <p>This seller has no sarees listed now.</p> : <Loading rows={2} />;
+  if (!products.length) return data?.length === 0 ? <p>This seller has no sarees listed now.</p> : <Loading rows={2} />;
   return (
     <>
       <Field label="Saree">

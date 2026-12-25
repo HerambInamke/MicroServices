@@ -89,7 +89,8 @@ export function merge(held: Message[], incoming: Message[]) {
 /** Notification bodies carry raw ids and "4500.00 INR"; show neither. */
 export function plain(n: Pick<Notification, 'body' | 'refId'>) {
   return n.body
-    .replace(`Order ${n.refId}`, 'Your order')
+    .replace(`Order ${n.refId} placed for`, 'A shop placed an order for')
+    .replace(`Order ${n.refId}`, 'The order')
     .replace(`Piece ${n.refId}`, 'A piece')
     .replace(/(\d+(?:\.\d+)?) INR/, (_, amount) => money(Number(amount)));
 }
@@ -103,10 +104,10 @@ export function refLink(n: Pick<Notification, 'refType' | 'refId'>) {
 const known = new Map<string, unknown>();
 const asked = new Map<string, Promise<void>>();
 
-function useLookup<T>(path: string): T | null | undefined {
-  const [, redraw] = useState(0);
+function useLookup<T>(path: string): { data: T | null | undefined; settled: boolean } {
+  const [answered, setAnswered] = useState<string>();
   useEffect(() => {
-    if (known.has(path)) return;
+    if (known.has(path)) return setAnswered(path); // another row's request may have just finished
     let live = true;
     let request = asked.get(path);
     if (!request) {
@@ -118,20 +119,20 @@ function useLookup<T>(path: string): T | null | undefined {
         .finally(() => asked.delete(path));
       asked.set(path, request);
     }
-    request.then(() => live && redraw((n) => n + 1));
+    request.then(() => live && setAnswered(path));
     return () => {
       live = false;
     };
   }, [path]);
-  return known.get(path) as T | null | undefined;
+  return { data: known.get(path) as T | null | undefined, settled: known.has(path) || answered === path };
 }
 
-export const useProduct = (id: string | number) => useLookup<Product>(`/products/${encodeURIComponent(id)}`);
+export const useProduct = (id: string | number) => useLookup<Product>(`/products/${encodeURIComponent(id)}`).data;
 export const productName = (p: Product | null | undefined) => (p ? p.name : p === null ? 'A saree no longer listed' : 'Saree');
 
 /** Like BusinessName, but asked for once: lists repeat the same few businesses. */
 export function Party({ userId, link = false }: { userId: string; link?: boolean }) {
-  const profile = useLookup<{ businessName: string }>(`/profiles/${encodeURIComponent(userId)}`);
-  const name = profile === undefined ? '…' : (profile?.businessName ?? shortId(userId));
+  const { data: profile, settled } = useLookup<{ businessName: string }>(`/profiles/${encodeURIComponent(userId)}`);
+  const name = profile?.businessName ?? (settled ? shortId(userId) : '…');
   return link ? <Link to={`/sellers/${encodeURIComponent(userId)}`}>{name}</Link> : <>{name}</>;
 }

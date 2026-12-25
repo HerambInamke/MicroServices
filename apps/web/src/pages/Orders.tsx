@@ -85,7 +85,8 @@ function Row({ order: o, role, todo }: { order: Order; role: string; todo?: stri
       </div>
       <div className="deal-state">
         <strong className="num">{money(o.total)}</strong>
-        {o.paymentStatus === 'refund_due' ? <span className="status bad">Refund due</span> : <Status value={o.status} />}
+        <Status value={o.status} />
+        {o.paymentStatus === 'refund_due' && <span className="status bad">Refund due</span>}
         {todo && <span className="deal-todo">{todo}</span>}
       </div>
     </li>

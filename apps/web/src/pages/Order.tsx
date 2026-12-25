@@ -117,7 +117,7 @@ export function Order() {
             <p className="note bad">
               <strong>Refund due.</strong>{' '}
               {seller
-                ? 'A payment from the buyer arrived but could not be used for this order. It has to be sent back to them. Do not ship because of that payment.'
+                ? `A payment from the buyer arrived but could not be used for this order. It has to be sent back to them.${['placed', 'confirmed'].includes(order.status) ? ' Do not ship because of that payment.' : ''}`
                 : 'Your payment arrived but could not be used for this order. The money has to be sent back to you. This is done by hand, so it is not instant.'}
             </p>
           )}
