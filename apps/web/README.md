@@ -1,7 +1,7 @@
 # web
 
-Vite + React + TypeScript single-page app. It talks only to the API gateway (`/api/v1/...`); it is not part of
-`docker-compose.yml`.
+Vite + React + TypeScript single-page app. It talks only to the API gateway (`/api/v1/...`). `docker compose up`
+serves the built app at http://localhost:8080; the steps below are for working on it.
 
 ## Run
 
@@ -17,15 +17,22 @@ The dev server proxies `/api` (REST and WebSockets) to `http://localhost:3000`, 
 
 ## Pages
 
-| Path | What | Login |
+| Path | What | Who |
 |---|---|---|
-| `/login` | log in, or sign up as retailer / wholesaler / weaver / dye-house | no |
-| `/` | product list; search box uses `GET /search?type=product` | no |
-| `/products/:id` | details and price tiers; retailers can place an order or message the wholesaler | no |
-| `/verify/:code?` | enter a tag code, see the piece's chain of custody (`GET /qr/:code/resolve`) | no |
-| `/orders` | own orders and their status | yes |
-| `/chat/:threadId?` | conversations and text messages; new messages arrive over `/api/v1/ws/chat/:threadId` | yes |
-| `/notifications` | inbox with mark-read | yes |
+| `/` | example record as cloth, latest listings | everyone |
+| `/login` | log in or sign up as retailer, wholesaler, weaver or dye house | everyone |
+| `/catalog`, `/products/:id`, `/sellers/:id` | search, price steps, ordering, seller page | everyone; retailers order |
+| `/verify/:code?` | what a scanned tag opens: who has had the piece, and whether the record matches | everyone |
+| `/orders`, `/orders/:id` | progress, payment, cancelling, reviews | retailer, wholesaler |
+| `/chat/:threadId?` | messages and price offers, live | retailer, wholesaler |
+| `/notifications`, `/account` | inbox; business profile and account id | logged in |
+| `/sell`, `/sell/new`, `/sell/:id`, `/sell/insights` | listings, photos, stock, design protection, sales | wholesaler |
+| `/pieces`, `/pieces/new`, `/pieces/:id` | custody: add, hand over, accept and sign, print the tag | logged in; weavers add |
+| `/signing-key`, `/check-design` | device key or browser wallet; compare a photo with registered designs | logged in |
+| `/admin` | categories, roles, design disputes, upkeep | admin |
+
+Shared parts: `ui.tsx` (building blocks), `Cloth.tsx` and `weave.ts` (the woven cloth), `api.ts` (calls, session, live
+sockets), `style.css` (design tokens).
 
 The session (access + refresh token and the `/auth/me` user) is kept in `localStorage`. On a 401 the client
 refreshes once (shared by parallel requests, since refresh tokens are single-use) and retries; if the refresh

@@ -84,9 +84,10 @@ step('admin created category (wholesaler forbidden)');
 
 const product = await api('POST', '/products', {
   token: wholesaler.token,
-  body: { name: 'Kanjeevaram Silk Saree', description: 'Pure mulberry silk', categoryId: category.data.id, moq: 10, basePrice: 2500 },
+  body: { name: 'Kanjeevaram Silk Saree', description: 'Pure mulberry silk', categoryId: category.data.id, moq: 10, basePrice: 2500, imageIds: [media.data.id] },
 });
 assert.equal(product.status, 201, JSON.stringify(product));
+assert.deepEqual(product.data.imageIds, [media.data.id]);
 assert.equal((await api('POST', '/products', { token: retailer.token, body: { name: 'x', categoryId: category.data.id, moq: 1, basePrice: 1 } })).status, 403);
 const tiers = await api('POST', `/products/${product.data.id}/price-tiers`, {
   token: wholesaler.token,
@@ -163,6 +164,7 @@ const tag = await api('POST', `/qr/${pieceId}/generate`, { token: weaver.token }
 assert.equal(tag.status, 201, JSON.stringify(tag));
 assert.ok(Buffer.from(tag.data.pngBase64, 'base64').subarray(0, 4).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47])));
 assert.equal((await api('POST', `/qr/${pieceId}/generate`, { token: dyeHouse.token })).status, 403);
+assert.equal(new URL(tag.data.resolveUrl).pathname, `/verify/${tag.data.code}`); // a scan opens the web app, not JSON
 step(`weaver generated QR code ${tag.data.code} (non-owner refused)`);
 
 async function handoff(from, to) {
@@ -181,6 +183,13 @@ step(`dye-house signed receipt on-chain (tx ${first.txHash})`);
 // Negative paths on the next offer: a stranger cannot accept, a forged signature is rejected.
 const offerToSeller = await api('POST', `/pieces/${pieceId}/handoffs`, { token: dyeHouse.token, body: { toUserId: seller.id } });
 assert.equal(offerToSeller.status, 201, JSON.stringify(offerToSeller));
+const mine = (who) => api('GET', '/pieces/mine', { token: who.token });
+assert.equal((await api('GET', '/pieces/mine')).status, 401);
+assert.deepEqual((await mine(seller)).data.incoming.map((p) => p.id), [pieceId]);
+assert.deepEqual((await mine(dyeHouse)).data.owned.map((p) => p.id), [pieceId]);
+assert.deepEqual((await mine(weaver)).data, { owned: [], incoming: [] });
+await eventually('handoff offer in the inbox', async () => (await api('GET', '/notifications', { token: seller.token })).data.some((n) => n.type === 'piece.handoff.offered' && n.refId === pieceId));
+step('the offered piece shows up for the recipient, who is notified');
 const forged = await Wallet.createRandom().signMessage(getBytes(offerToSeller.data.pendingHandoff.dataHash));
 assert.equal((await api('POST', `/pieces/${pieceId}/handoffs/accept`, { token: shop.token, body: { signature: forged } })).status, 403);
 assert.equal((await api('POST', `/pieces/${pieceId}/handoffs/accept`, { token: seller.token, body: { signature: forged } })).status, 403);
@@ -330,12 +339,15 @@ assert.equal(oversell.status, 409, JSON.stringify(oversell));
 assert.equal(oversell.error.code, 'OUT_OF_STOCK');
 assert.equal((await api('GET', `/inventory/${pid}`)).data.total, 4);
 assert.equal((await api('POST', '/inventory/reserve', { token: adminToken, body: { orderId: 'x', items: [{ productId: pid, qty: 1 }] } })).status, 404);
+assert.equal((await api('POST', '/inventory/settle', { token: adminToken, body: { orderId: 'x' } })).status, 404);
 step('stock 10: order of 6 placed, second order of 6 refused (409); reserve not reachable from outside');
 
-const cancelled = await api('PATCH', `/orders/${firstBuy.data.id}/status`, { token: wholesaler.token, body: { status: 'cancelled' } });
+const asRetailer = (status) => api('PATCH', `/orders/${firstBuy.data.id}/status`, { token: retailer.token, body: { status } });
+assert.equal((await asRetailer('confirmed')).status, 403);
+const cancelled = await asRetailer('cancelled');
 assert.equal(cancelled.status, 200, JSON.stringify(cancelled));
 assert.equal((await api('GET', `/inventory/${pid}`)).data.total, 10);
-step('cancelling the order released its stock');
+step('the buyer cancelled their own order (but cannot confirm it) and its stock was released');
 
 assert.equal((await api('GET', `/analytics/seller/${wholesaler.id}/summary`, { token: retailer.token })).status, 403);
 const summary = await eventually('seller summary', async () => {
