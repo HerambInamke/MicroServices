@@ -313,7 +313,7 @@ func (s *immuStore) backfillIndex(ctx context.Context) error {
 }
 
 // sessionLost reports that immudb restarted and forgot our session. The client never opens a new one by itself.
-func sessionLost(err error) bool { return err != nil && strings.Contains(err.Error(), "no session found") }
+func sessionLost(err error) bool { return err != nil && strings.Contains(err.Error(), "session not found") }
 
 func (s *immuStore) Pending(ctx context.Context, limit int) ([]Pending, error) {
 	// Sent entries are deleted, and immudb scans skip deleted keys. Key order is per-piece history order.
